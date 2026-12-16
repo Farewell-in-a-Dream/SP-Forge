@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+id = "sp_editable_import"
+version = "1.0.0"
+name = "SP Forge - Silver Palace"
+tagline = "Edit UEFormat meshes and build Silver Palace character mods"
+maintainer = "SP Blender Tools"
+type = "add-on"
+blender_version_min = "5.0.0"
+platforms = ["windows-x64"]
+website = "https://github.com/Hajimicat-1/SP-Forge"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Import-Export", "Mesh"]
+
+[permissions]
+files = "Read exported meshes and textures and write local UE builds"
+

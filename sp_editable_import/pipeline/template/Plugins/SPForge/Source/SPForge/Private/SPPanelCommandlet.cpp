@@ -1,0 +1,346 @@
+#include "SPPanelCommandlet.h"
+#include "SPSettings.h"
+#include "Modules/ModuleManager.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "Animation/AnimBlueprint.h"
+#include "Animation/AnimBlueprintGeneratedClass.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimNode_LinkedInputPose.h"
+#include "AnimGraphNode_Root.h"
+#include "AnimGraphNode_LinkedInputPose.h"
+#include "AnimGraphNode_LinkedAnimGraph.h"
+#include "Blueprint/UserWidget.h"
+#include "Blueprint/WidgetBlueprintLibrary.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Factories/AnimBlueprintFactory.h"
+#include "GameFramework/PlayerController.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
+#include "Kismet/KismetSystemLibrary.h"
+#include "Kismet/GameplayStatics.h"
+#include "Kismet/KismetMathLibrary.h"
+#include "K2Node_CallFunction.h"
+#include "K2Node_CallArrayFunction.h"
+#include "K2Node_GetArrayItem.h"
+#include "K2Node_ExecutionSequence.h"
+#include "Kismet/KismetArrayLibrary.h"
+#include "K2Node_IfThenElse.h"
+#include "K2Node_Event.h"
+#include "K2Node_VariableGet.h"
+#include "K2Node_VariableSet.h"
+#include "Nodes/K2Node_CreateWidget.h"
+#include "EdGraph/EdGraph.h"
+#include "EdGraphSchema_K2.h"
+#include "UObject/SavePackage.h"
+#include "Misc/PackageName.h"
+#include "HAL/FileManager.h"
+#include "Misc/Paths.h"
+IMPLEMENT_MODULE(FDefaultModuleImpl, SPForge)
+
+UClass* SPBuildPanel();
+bool SPBuildDisk(UClass*);
+namespace SPF
+{
+using K=UEdGraphSchema_K2;
+bool Good=true;
+bool Save(UObject* Obj){
+    UPackage* P=Obj->GetOutermost();
+    FString Fn=FPackageName::LongPackageNameToFilename(P->GetName(),FPackageName::GetAssetPackageExtension());
+    IFileManager::Get().MakeDirectory(*FPaths::GetPath(Fn),true);
+    FSavePackageArgs Args;
+    Args.TopLevelFlags=RF_Standalone|RF_Public;
+    Obj->MarkPackageDirty();
+    return UPackage::SavePackage(P,Obj,*Fn,Args);
+}
+template<class T,class F>
+T* New(UEdGraph* G,int X,int Y,F Init){
+    FGraphNodeCreator<T> Creator(*G);
+    T* N=Creator.CreateNode(false);
+    N->NodePosX=X; N->NodePosY=Y;
+    Init(N);
+    Creator.Finalize();
+    return N;
+}
+UEdGraphPin* Pin(UEdGraphNode* N,FName Name,EEdGraphPinDirection Dir=EGPD_Input){
+    UEdGraphPin* P=N?N->FindPin(Name,Dir):nullptr;
+    if(!P){
+        Good=false;
+        UE_LOG(LogTemp,Error,TEXT("SP_PANEL missing %s on %s"),*Name.ToString(),*GetNameSafe(N));
+        if(N)for(auto* Q:N->Pins) UE_LOG(LogTemp,Display,TEXT("SP_PANEL   pin %s (%d)"),*Q->PinName.ToString(),(int)Q->Direction);
+    }
+    return P;
+}
+void Link(UEdGraphPin* A,UEdGraphPin* B){
+    if(!A||!B||!A->GetOwningNode()->GetSchema()->TryCreateConnection(A,B)){
+        Good=false;
+        UE_LOG(LogTemp,Error,TEXT("SP_PANEL link rejected from %s to %s"),A?*A->PinName.ToString():TEXT("null"),B?*B->PinName.ToString():TEXT("null"));
+    }
+}
+UEdGraphPin* Pose(UEdGraphNode* N,EEdGraphPinDirection Dir){
+    for(auto* P:N->Pins)if(P->Direction==Dir && P->PinType.PinCategory==K::PC_Struct && P->PinType.PinSubCategoryObject==FPoseLink::StaticStruct())return P;
+    UE_LOG(LogTemp,Error,TEXT("SP_PANEL pose pin missing: %s"),*N->GetName());
+    for(auto* P:N->Pins) UE_LOG(LogTemp,Display,TEXT("SP_PANEL candidate %s %s"),*P->PinName.ToString(),*GetNameSafe(P->PinType.PinSubCategoryObject.Get()));
+    return nullptr;
+}
+bool Compile(UBlueprint* BP){
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+    FKismetEditorUtilities::CompileBlueprint(BP,EBlueprintCompileOptions::SkipGarbageCollection);
+    return Good && BP->Status!=BS_Error && BP->GeneratedClass;
+}
+bool MakePose(UAnimBlueprint* BP,UClass* Source){
+    UEdGraph* AG=nullptr;
+    UAnimGraphNode_Root* Root=nullptr;
+    for(UEdGraph* G:BP->FunctionGraphs){
+        if(!G||G->GetFName()!=FName(TEXT("AnimGraph")))continue;
+        for(UEdGraphNode* N:G->Nodes)if(auto* R=Cast<UAnimGraphNode_Root>(N)){Root=R;AG=G;break;}
+    }
+    if(!AG||!Root){UE_LOG(LogTemp,Error,TEXT("SP_PANEL missing AnimGraph root"));return false;}
+    if(!Source){
+        for(UEdGraphNode* N:AG->Nodes)if(Cast<UAnimGraphNode_LinkedInputPose>(N))return true;
+    }
+    auto* Input=New<UAnimGraphNode_LinkedInputPose>(AG,-720,0,[](auto* Node){Node->Node.Name=FAnimNode_LinkedInputPose::DefaultInputPoseName;});
+    UEdGraphPin* Out=Pose(Input,EGPD_Output);
+    if(Source){
+        auto* Linked=New<UAnimGraphNode_LinkedAnimGraph>(AG,-360,0,[&](auto* Node){
+            Node->Node.InstanceClass=Source;
+            // Same member reference assigned by the UE 5.4 AnimGraph asset spawner.
+            FStructProperty* Property=FindFProperty<FStructProperty>(Node->GetClass(),TEXT("FunctionReference"));
+            if(!Property){ Good=false;return; }
+            Property->ContainerPtrToValuePtr<FMemberReference>(Node)->SetExternalMember(K::GN_AnimGraph,Source);
+        });
+        Link(Out,Pose(Linked,EGPD_Input));
+        Out=Pose(Linked,EGPD_Output);
+    }
+    Link(Out,Pose(Root,EGPD_Input));
+    if(!Good||!Compile(BP))return false;
+    auto* Cls=CastChecked<UAnimBlueprintGeneratedClass>(BP->GeneratedClass);
+    UE_LOG(LogTemp,Display,TEXT("SP_PANEL pose %s links=%d"),*BP->GetName(),Cls->GetLinkedAnimGraphNodeProperties().Num());
+    return true;
+}
+UK2Node_CallFunction* Fn(UEdGraph* G,UClass* Cls,const TCHAR* Name,int X,int Y){
+    UFunction* F=Cls->FindFunctionByName(FName(Name));
+    if(!F){UE_LOG(LogTemp,Error,TEXT("SP_PANEL missing function: %s"),Name);Good=false;return nullptr;}
+    return New<UK2Node_CallFunction>(G,X,Y,[&](auto* N){N->SetFromFunction(F);});
+}
+UEdGraphPin* Return(UEdGraphNode* FnNode){return Pin(FnNode,K::PN_ReturnValue,EGPD_Output);}
+UEdGraphPin* Then(UEdGraphNode* N){return Pin(N,K::PN_Then,EGPD_Output);}
+UEdGraphPin* Exec(UEdGraphNode* N){return Pin(N,K::PN_Execute);}
+UK2Node_IfThenElse* Gate(UEdGraph* G,UEdGraphPin* Before,UEdGraphPin* Test,int X,int Y){
+    auto* N=New<UK2Node_IfThenElse>(G,X,Y,[](auto*){});
+    Link(Before,N->GetExecPin());Link(Test,N->GetConditionPin());
+    return N;
+}
+UEdGraphPin* Valid(UEdGraph* G,UEdGraphPin* Val,int X,int Y){
+    auto* N=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("IsValid"),X,Y);
+    Link(Val,Pin(N,TEXT("Object")));
+    return Return(N);
+}
+bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass,bool Lazy){
+    const FName Member(TEXT("SPView"));
+    FEdGraphPinType Var;
+    Var.PinCategory=K::PC_Object;
+    Var.PinSubCategoryObject=WidgetClass;
+    FEdGraphPinType Flag;Flag.PinCategory=K::PC_Boolean;
+    const FName Checked(TEXT("SPFramesToLookup"));
+    FEdGraphPinType Count;Count.PinCategory=K::PC_Int;
+    if(!FBlueprintEditorUtils::AddMemberVariable(BP,Checked,Count))return false;
+    for(const auto& Item:SPSettings().Controls)
+        if(!Item.Palette() && !FBlueprintEditorUtils::AddMemberVariable(BP,Item.Hidden,Flag))return false;
+    if(!FBlueprintEditorUtils::AddMemberVariable(BP,Member,Var))return false;
+    if(!Compile(BP))return false;
+    UEdGraph* G=FBlueprintEditorUtils::FindEventGraph(BP);
+    if(!G)return false;
+    const K* S=CastChecked<K>(G->GetSchema());
+    TArray<UEdGraphNode*> Old=G->Nodes;
+    for(auto* N:Old)if(N)N->DestroyNode();
+    auto* Event=New<UK2Node_Event>(G,-1700,0,[](auto* N){
+        N->EventReference.SetExternalMember(TEXT("BlueprintUpdateAnimation"),UAnimInstance::StaticClass());
+        N->bOverrideFunction=true;
+    });
+    auto* Get=S->SpawnVariableGetNode(FVector2D(-1750,350),G,Member,nullptr);
+    auto* Current=Pin(Get,Member,EGPD_Output);
+    auto* Mesh=Fn(G,UAnimInstance::StaticClass(),TEXT("GetOwningComponent"),-1100,580);
+    auto* HasMesh=Gate(G,Then(Event),Valid(G,Return(Mesh),-920,380),-650,0);
+    auto* Visible=Fn(G,USceneComponent::StaticClass(),TEXT("IsVisible"),-680,240);
+    Link(Return(Mesh),Pin(Visible,K::PN_Self));
+    auto* IfVisible=Gate(G,HasMesh->GetThenPin(),Return(Visible),-410,0);
+    auto* Index=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("GetMaterialIndex"),-430,380);
+    Link(Return(Mesh),Pin(Index,K::PN_Self));
+    S->TrySetDefaultValue(*Pin(Index,TEXT("MaterialSlotName")),SPSettings().LocalFirst().FirstSlot);
+    auto* Match=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_IntInt"),-150,230);
+    Link(Return(Index),Pin(Match,TEXT("A")));
+    S->TrySetDefaultValue(*Pin(Match,TEXT("B")),FString::FromInt(SPSettings().LocalFirst().Slots[0]));
+    auto* CorrectSlot=Gate(G,IfVisible->GetThenPin(),Return(Match),80,0);
+    // Each visible instance runs its own post process. Keep only one panel per mesh
+    // in this world. Unbound hosts retry at low frequency even without key input.
+    auto* Work=New<UK2Node_ExecutionSequence>(G,310,0,[](auto*){});
+    Link(CorrectSlot->GetThenPin(),Exec(Work));
+    auto* Existing=Gate(G,Work->GetThenPinGivenIndex(0),Valid(G,Current,350,-480),540,-250);
+    auto* InViewport=Fn(G,UUserWidget::StaticClass(),TEXT("IsInViewport"),700,-410);
+    Link(Current,Pin(InViewport,K::PN_Self));
+    auto* Ready=Gate(G,Existing->GetThenPin(),Return(InViewport),990,-250);
+    auto* Clear=S->SpawnVariableSetNode(FVector2D(1190,-150),G,Member,nullptr);
+    Link(Ready->GetElsePin(),Exec(Clear));
+    auto* PC=Fn(G,UGameplayStatics::StaticClass(),TEXT("GetPlayerController"),-40,620);
+    auto* HasPlayer=Gate(G,Existing->GetElsePin(),Valid(G,Return(PC),210,350),420,0);
+    Link(Then(Clear),HasPlayer->GetExecPin());
+    auto* Local=Fn(G,AController::StaticClass(),TEXT("IsLocalPlayerController"),420,700);
+    Link(Return(PC),Pin(Local,K::PN_Self));
+    auto* HasLocal=Gate(G,HasPlayer->GetThenPin(),Return(Local),680,0);
+    auto Down=[&](const TCHAR* Key,int Y){
+        auto* Check=Fn(G,APlayerController::StaticClass(),TEXT("IsInputKeyDown"),680,Y);
+        Link(Return(PC),Pin(Check,K::PN_Self));
+        S->TrySetDefaultValue(*Pin(Check,TEXT("Key")),SPPhysical(Key));
+        return Return(Check);
+    };
+    auto Binary=[&](const TCHAR* Op,UEdGraphPin* A,UEdGraphPin* B,int X,int Y){
+        auto* N=Fn(G,UKismetMathLibrary::StaticClass(),Op,X,Y);
+        Link(A,Pin(N,TEXT("A")));Link(B,Pin(N,TEXT("B")));return Return(N);
+    };
+    UEdGraphPin* Any=Down(*SPSettings().PanelKey,320);
+    int32 Row=0;
+    for(const auto& Item:SPSettings().Controls){Any=Binary(TEXT("BooleanOR"),Any,Down(*Item.Key,600+Row*180),985+Row*210,420);++Row;}
+    auto* Tried=S->SpawnVariableGetNode(FVector2D(780,210),G,Checked,nullptr);
+    auto* First=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("LessEqual_IntInt"),970,210);
+    Link(Pin(Tried,Checked,EGPD_Output),Pin(First,TEXT("A")));
+    auto* Request=Gate(G,HasLocal->GetThenPin(),Binary(TEXT("BooleanOR"),Any,Return(First),1170,210),1390,0);
+    auto* Mark=S->SpawnVariableSetNode(FVector2D(1580,0),G,Checked,nullptr);
+    Link(Request->GetThenPin(),Exec(Mark));S->TrySetDefaultValue(*Pin(Mark,Checked),TEXT("45"));
+    auto* Dec=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Subtract_IntInt"),1350,470);
+    Link(Pin(Tried,Checked,EGPD_Output),Pin(Dec,TEXT("A")));S->TrySetDefaultValue(*Pin(Dec,TEXT("B")),TEXT("1"));
+    auto* Wait=S->SpawnVariableSetNode(FVector2D(1560,430),G,Checked,nullptr);
+    Link(Request->GetElsePin(),Exec(Wait));Link(Return(Dec),Pin(Wait,Checked));
+    auto* Find=Fn(G,UWidgetBlueprintLibrary::StaticClass(),TEXT("GetAllWidgetsOfClass"),1770,0);
+    Link(Then(Mark),Exec(Find));S->TrySetDefaultObject(*Pin(Find,TEXT("WidgetClass")),WidgetClass);
+    S->TrySetDefaultValue(*Pin(Find,TEXT("TopLevelOnly")),TEXT("true"));
+    auto* Widgets=Pin(Find,TEXT("FoundWidgets"),EGPD_Output);
+    auto* NonEmpty=New<UK2Node_CallArrayFunction>(G,1960,120,[](auto* N){N->SetFromFunction(UKismetArrayLibrary::StaticClass()->FindFunctionByName(TEXT("Array_IsNotEmpty")));});
+    Link(Widgets,NonEmpty->GetTargetArrayPin());
+    auto* Found=Gate(G,Then(Find),Return(NonEmpty),2170,0);
+    auto* GetFirst=New<UK2Node_GetArrayItem>(G,2180,-200,[](auto*){});
+    Link(Widgets,GetFirst->GetTargetArrayPin());
+    auto* Reuse=S->SpawnVariableSetNode(FVector2D(2400,-180),G,Member,nullptr);
+    Link(Found->GetThenPin(),Exec(Reuse));Link(GetFirst->GetResultPin(),Pin(Reuse,Member));
+    // Start the collapsed controller only for a recent mesh or a direct key request.
+    // No disk access, asset load, or save class reference from an animation event.
+    auto* Recent=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("WasRecentlyRendered"),2150,360);
+    Link(Return(Mesh),Pin(Recent,K::PN_Self));S->TrySetDefaultValue(*Pin(Recent,TEXT("Tolerance")),TEXT("0.35"));
+    auto* Start=Gate(G,Found->GetElsePin(),Binary(TEXT("BooleanOR"),Any,Return(Recent),2410,360),2650,80)->GetThenPin();
+    // After resolving the view, read shared intent once for each toggle. No game
+    // config or saved data is mutated. No object outside this mesh class is changed.
+    auto* Copy=Gate(G,Work->GetThenPinGivenIndex(1),Valid(G,Current,400,950),680,920);
+    auto* Flow=Copy->GetThenPin();int X=940;
+    for(const auto& C:SPSettings().Controls){
+        if(C.Palette()||C.Route!=SPSettings().Local)continue;
+        auto* Prop=FindFProperty<FBoolProperty>(WidgetClass,C.Hidden);if(!Prop)return false;
+        auto* Read=New<UK2Node_VariableGet>(G,X,1140,[&](auto* N){N->SetFromProperty(Prop,false,WidgetClass);});
+        Link(Current,Pin(Read,K::PN_Self));
+        auto* Set=S->SpawnVariableSetNode(FVector2D(X,920),G,C.Hidden,nullptr);
+        Link(Flow,Exec(Set));Link(Pin(Read,C.Hidden,EGPD_Output),Pin(Set,C.Hidden));Flow=Then(Set);X+=220;
+    }
+    auto* Apply=New<UK2Node_ExecutionSequence>(G,X+200,920,[](auto*){});
+    Link(Flow,Exec(Apply));Link(Copy->GetElsePin(),Exec(Apply));
+    int OutIndex=0;
+    auto Branch=[&](){if(OutIndex>=2)Apply->AddInputPin();return Apply->GetThenPinGivenIndex(OutIndex++);};
+    for(const auto& Pair:SPSettings().Mirrors){
+        int Y=1450+OutIndex*310;
+        auto ReadMat=[&](int Id,int DX){
+            auto* N=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("GetMaterial"),DX,Y);
+            Link(Return(Mesh),Pin(N,K::PN_Self));S->TrySetDefaultValue(*Pin(N,TEXT("ElementIndex")),FString::FromInt(Id));return Return(N);
+        };
+        auto* Parent=ReadMat(Pair.Value,800);auto* Extra=ReadMat(Pair.Key,1000);
+        auto* Changed=Binary(TEXT("NotEqual_ObjectObject"),Parent,Extra,1250,Y);
+        auto* Different=Gate(G,Branch(),Binary(TEXT("BooleanAND"),Valid(G,Parent,1100,Y+130),Changed,1450,Y),1670,Y);
+        auto* Assign=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("SetMaterial"),1920,Y);
+        Link(Different->GetThenPin(),Exec(Assign));Link(Return(Mesh),Pin(Assign,K::PN_Self));
+        Link(Parent,Pin(Assign,TEXT("Material")));S->TrySetDefaultValue(*Pin(Assign,TEXT("ElementIndex")),FString::FromInt(Pair.Key));
+    }
+    for(const auto& C:SPSettings().Controls)if(!C.Palette()&&C.Route==SPSettings().Local)for(int32 Slot:C.Slots){
+        int Y=1450+OutIndex*310;
+        auto* GetHidden=S->SpawnVariableGetNode(FVector2D(850,Y+100),G,C.Hidden,nullptr);
+        auto* Hidden=Pin(GetHidden,C.Hidden,EGPD_Output);
+        auto* Wanted=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Not_PreBool"),1140,Y+100);Link(Hidden,Pin(Wanted,TEXT("A")));
+        auto* Read=Fn(G,USkinnedMeshComponent::StaticClass(),TEXT("IsMaterialSectionShown"),1250,Y);
+        Link(Branch(),Exec(Read));Link(Return(Mesh),Pin(Read,K::PN_Self));
+        S->TrySetDefaultValue(*Pin(Read,TEXT("MaterialID")),FString::FromInt(Slot));
+        auto* Need=Gate(G,Then(Read),Binary(TEXT("EqualEqual_BoolBool"),Return(Read),Hidden,1500,Y+120),1700,Y);
+        auto* Chain=Need->GetThenPin();
+        for(int L=0;L<SPSettings().LODs;++L){
+            auto* Show=Fn(G,USkinnedMeshComponent::StaticClass(),TEXT("ShowMaterialSection"),1920+L*250,Y);
+            Link(Chain,Exec(Show));Link(Return(Mesh),Pin(Show,K::PN_Self));Link(Return(Wanted),Pin(Show,TEXT("bShow")));
+            S->TrySetDefaultValue(*Pin(Show,TEXT("MaterialID")),FString::FromInt(Slot));
+            S->TrySetDefaultValue(*Pin(Show,TEXT("SectionIndex")),FString::FromInt(Slot));
+            S->TrySetDefaultValue(*Pin(Show,TEXT("LODIndex")),FString::FromInt(L));Chain=Then(Show);
+        }
+    }
+    auto* Create=New<UK2Node_CreateWidget>(G,735,0,[](auto*){});
+    S->TrySetDefaultObject(*Create->GetClassPin(),WidgetClass);
+    Link(Start,Create->GetExecPin());
+    Link(Return(PC),Create->GetOwningPlayerPin());
+    Link(Return(Mesh),Pin(Create,TEXT("TargetMesh")));
+    auto* Created=Gate(G,Create->GetThenPin(),Valid(G,Create->GetResultPin(),1090,280),1250,0);
+    auto* Store=S->SpawnVariableSetNode(FVector2D(1510,0),G,Member,nullptr);
+    Link(Created->GetThenPin(),Exec(Store));
+    Link(Create->GetResultPin(),Pin(Store,Member));
+    auto* Add=Fn(G,UUserWidget::StaticClass(),TEXT("AddToViewport"),1790,0);
+    Link(Then(Store),Exec(Add));
+    Link(Create->GetResultPin(),Pin(Add,K::PN_Self));
+    S->TrySetDefaultValue(*Pin(Add,TEXT("ZOrder")),TEXT("1750"));
+    if(!Good||!Compile(BP))return false;
+    return BP->GeneratedClass->IsFunctionImplementedInScript(TEXT("BlueprintUpdateAnimation"));
+}
+}
+
+USPPanelCommandlet::USPPanelCommandlet()
+{
+    IsEditor = true;
+    IsServer = false;
+    IsClient = false;
+    LogToConsole = true;
+    ShowErrorCount = true;
+}
+int32 USPPanelCommandlet::Main(const FString& Params)
+{
+    UE_LOG(LogTemp,Display,TEXT("SP_PANEL Builder ready"));
+    using namespace SPF;
+    auto& Config=SPSettings(); if(!Config.Load())return 2;
+
+    const TCHAR* OutPath=*Config.Host;
+    const TCHAR* OutName=TEXT("ABP_CloakHost");
+    USkeletalMesh* Mesh=LoadObject<USkeletalMesh>(nullptr,*(Config.Mesh+TEXT(".")+FPackageName::GetShortName(Config.Mesh)));
+    if(!Mesh||!Mesh->GetSkeleton())return 3;
+    UAnimBlueprint* Parent=nullptr;
+    if(!Config.Post.IsEmpty()){
+        Parent=LoadObject<UAnimBlueprint>(nullptr,*(Config.Post+TEXT(".")+FPackageName::GetShortName(Config.Post)));
+        if(!Parent)return 3;
+    }
+    if(Config.ReuseHost){
+        auto* Existing=Cast<UAnimBlueprintGeneratedClass>(LoadClass<UAnimInstance>(nullptr,*(Config.Host+TEXT(".ABP_CloakHost_C"))));
+        if(!Existing || Existing->GetTargetSkeleton()!=Mesh->GetSkeleton() ||
+           !Existing->IsFunctionImplementedInScript(TEXT("BlueprintUpdateAnimation")))return 9;
+        Mesh->SetPostProcessAnimBlueprint(Existing);
+        Mesh->PostEditChange();
+        if(!Save(Mesh))return 10;
+        UE_LOG(LogTemp,Display,TEXT("SP_PANEL SHARED %s %s"),*Config.Mesh,*Config.Host);
+        return 0;
+    }
+    if(Parent && (!MakePose(Parent,nullptr)||!Save(Parent)))return 4;
+    UClass* WBP=Config.ReuseWidget?LoadClass<UUserWidget>(nullptr,*(Config.Widget+TEXT(".WBP_Cloak_C"))):SPBuildPanel();
+    if(!WBP||(!Config.ReuseWidget&&!SPBuildDisk(WBP)))return 5;
+    auto* Fac=NewObject<UAnimBlueprintFactory>();
+    Fac->TargetSkeleton=Mesh->GetSkeleton();Fac->ParentClass=UAnimInstance::StaticClass();
+    UFactory* Factory=Fac;
+    auto* Host=Cast<UAnimBlueprint>(Factory->FactoryCreateNew(UAnimBlueprint::StaticClass(),CreatePackage(OutPath),FName(OutName),RF_Public|RF_Standalone,nullptr,GWarn));
+    if(!Host)return 6;
+    FAssetRegistryModule::AssetCreated(Host);
+    // UE supplies the input pose to the post-process instance. Without a
+    // source post-process graph, link that input directly to the root.
+    UClass* Source=Parent?Parent->GeneratedClass.Get():nullptr;
+    if(!MakePose(Host,Source)||!MakeBootstrap(Host,WBP,true)||!Save(Host))return 7;
+    Mesh->SetPostProcessAnimBlueprint(Host->GeneratedClass.Get());
+    Mesh->PostEditChange();
+    if(!Save(Mesh))return 8;
+    UE_LOG(LogTemp,Display,TEXT("SP_PANEL HOST SAVED %s / %s"),*Host->GeneratedClass->GetPathName(),*WBP->GetPathName());
+    return 0;
+}

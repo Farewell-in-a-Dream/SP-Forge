@@ -1,0 +1,10 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0.0",
+  "FriendlyName": "SP Forge Editor",
+  "CanContainContent": false,
+  "Modules": [
+    {"Name": "SPForge", "Type": "Editor", "LoadingPhase": "Default"}
+  ]
+}
