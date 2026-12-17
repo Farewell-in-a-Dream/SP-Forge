@@ -64,7 +64,7 @@ bool Build(UClass* PanelClass){
     FEdGraphPinType Flag;Flag.PinCategory=UEdGraphSchema_K2::PC_Boolean;
     FEdGraphPinType Vec;Vec.PinCategory=UEdGraphSchema_K2::PC_Struct;Vec.PinSubCategoryObject=TBaseStructure<FVector2D>::Get();
     FEdGraphPinType Number;Number.PinCategory=UEdGraphSchema_K2::PC_Int;
-    for(const auto& C:S.Controls)if(!FBlueprintEditorUtils::AddMemberVariable(Options,C.SaveField,C.Palette()?Number:Flag))return false;
+    for(const auto& C:S.Controls)if(!FBlueprintEditorUtils::AddMemberVariable(Options,C.SaveField,C.Indexed()?Number:Flag))return false;
     if(!FBlueprintEditorUtils::AddMemberVariable(Options,Saved,Vec)||!Compile(Options))return false;
     UClass* Data=Options->GeneratedClass.Get();
     auto* Helper=CastChecked<UWidgetBlueprint>(FKismetEditorUtilities::CreateBlueprint(UUserWidget::StaticClass(),CreatePackage(*S.Helper()),
@@ -89,7 +89,14 @@ bool Build(UClass* PanelClass){
     auto* Write=G.AsMesh(G.Run(Operation->GetThenPin(),Create),Create->GetReturnValuePin(),8,0,Data);
     auto* A=Read->GetValidCastPin();auto* B=Write->GetValidCastPin(); int X=10;
     auto Transfer=[&](FName Local,FName Field){
-        A=G.External(A,UI,PanelClass,Local,G.Read(Read->GetCastResultPin(),Data,Field,X,5),X,4);
+        auto* Value=G.Read(Read->GetCastResultPin(),Data,Field,X,5);
+        const auto* Control=S.Controls.FindByPredicate([&](const auto& C){return C.SaveField==Field;});
+        if(Control && Control->Outfit()){
+            auto* Limit=G.Call(UKismetMathLibrary::StaticClass(),TEXT("Clamp"),X,6);
+            G.Link(Value,Limit->FindPinChecked(TEXT("Value")));G.Default(Limit,TEXT("Min"),TEXT("0"));
+            G.Default(Limit,TEXT("Max"),*FString::FromInt(Control->Count()-1));Value=Limit->GetReturnValuePin();
+        }
+        A=G.External(A,UI,PanelClass,Local,Value,X,4);
         B=G.External(B,Write->GetCastResultPin(),Data,Field,G.Read(UI,PanelClass,Local,X,1),X,0);++X;
     };
     Transfer(Offset,Saved);for(const auto& C:S.Controls)Transfer(C.Hidden,C.SaveField);

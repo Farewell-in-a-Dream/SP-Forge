@@ -5,6 +5,11 @@ from math import isfinite
 import re
 from struct import pack, unpack_from
 
+if __package__:
+    from .hair_sampling import NIAGARA_VERSION, SAMPLING_TYPES, build_sampling_regions, read_sampling_profile, verify_sampling
+else:
+    from hair_sampling import NIAGARA_VERSION, SAMPLING_TYPES, build_sampling_regions, read_sampling_profile, verify_sampling
+
 
 DYNAMIC_SLOTS = ('ArrayProperty', 'StructProperty', 'DynamicUpdatedParameterInfo', '/Script/Engine')
 DYNAMIC_PARAMS = ('ArrayProperty', 'StructProperty', 'DynamicUpdatedParameter', '/Script/Engine')
@@ -16,9 +21,14 @@ _COMPONENT_SWITCHES = (
     'bUseHalfVectorFactor', 'bIsCartoonFace',
 )
 _OPERATIONS = ('EDynamicParamOpType::BONE_ALL', 'EDynamicParamOpType::BONE_POS_ONLY', 'EDynamicParamOpType::BONE_POS_ONLY_W')
-_HAIR_NAME = re.compile(r'(?:^|_)Hair[0-9]{2}$', re.IGNORECASE)
+_HAIR_NAME = re.compile(r'(?:^|_)Hair[0-9]*$', re.IGNORECASE)
 _PACKAGE = re.compile(r'/Game(?:/[A-Za-z0-9_-]+)+')
 _PRINTABLE_NAME = re.compile(r'[ -~]{1,1023}')
+_SECTION_FLAGS = ('bCastShadow', 'bVisibleInRayTracing')
+
+
+def is_hair_name(name):
+    return isinstance(name, str) and _HAIR_NAME.search(name) is not None
 
 
 def _require(condition, detail):
@@ -33,12 +43,42 @@ def _package(reference):
     return package
 
 
+def _is_name(value):
+    return isinstance(value, str) and _PRINTABLE_NAME.fullmatch(value) is not None
+
+
+def _source_sections(models, lod_count, material_count):
+    if models is None:
+        return None, None
+    _require(isinstance(models, list) and len(models) == lod_count, '原始渲染分段与 LOD 数量不符')
+    all_sections = []
+    flags = {}
+    for level, model in enumerate(models):
+        sections = model.get('Sections') if isinstance(model, dict) else None
+        _require(isinstance(sections, list) and sections, f'LOD {level} 缺少原始渲染分段')
+        base_index = base_vertex = 0
+        for row in sections:
+            _require(isinstance(row, dict) and type(row.get('MaterialIndex')) is int
+                     and 0 <= row['MaterialIndex'] < material_count, f'LOD {level} 的分段材质索引无效')
+            _require(all(type(row.get(key)) is int and 0 < row[key] <= 0x7fffffff for key in ('NumVertices', 'NumTriangles'))
+                     and row.get('BaseIndex') == base_index and row.get('BaseVertexIndex') == base_vertex,
+                     f'LOD {level} 的渲染分段范围无效')
+            base_index += row['NumTriangles'] * 3
+            base_vertex += row['NumVertices']
+            section = {key: row.get(key) for key in _SECTION_FLAGS}
+            _require(all(type(value) is bool for value in section.values()), f'LOD {level} 缺少阴影或光追可见性')
+            _require(flags.setdefault(row['MaterialIndex'], section) == section, '同一材质的原始分段可见性随 LOD 变化')
+        all_sections.append(sections)
+    _require(set(flags) == set(range(material_count)), '找不到原始材质槽的分段属性')
+    return all_sections, flags
+
+
 def read_hair_profile(mesh_export, slots):
     """Return JSON-safe property data in the source mesh's native slot order."""
     if not isinstance(mesh_export, dict) or mesh_export.get('Type') not in ('SkeletalMesh', 'USkeletalMesh'):
         return None
     name = mesh_export.get('Name')
-    if not isinstance(name, str) or _HAIR_NAME.search(name) is None:
+    if not is_hair_name(name):
         return None
 
     props = mesh_export.get('Properties')
@@ -46,10 +86,17 @@ def read_hair_profile(mesh_export, slots):
     _require(isinstance(props, dict) and isinstance(materials, list), '缺少网格属性或材质槽')
     _require(all(isinstance(row, dict) for row in materials), '无效的材质槽')
     names = [row.get('MaterialSlotName') for row in materials]
-    _require(names and all(isinstance(name, str) and _PRINTABLE_NAME.fullmatch(name) for name in names), '无效的材质槽名')
+    _require(names and all(_is_name(name) for name in names), '无效的材质槽名')
     _require(names == list(slots) and len(set(names)) == len(names), '头发属性的原始材质槽顺序不符')
-    orders = props.get('MaterialSlotRenderOrders')
-    parameters = props.get('MaterialSlotDynamicParameters')
+    # Optional UE fields can be omitted, explicitly empty or defined per slot.
+    # Keep these cases distinct and never create another character's parameters.
+    array_keys = ('MaterialSlotRenderOrders', 'MaterialSlotDynamicParameters')
+    absent = [key for key in (*array_keys, 'ComponentPreSettings', 'bEnableManualSort') if key not in props]
+    empty = [key for key in array_keys if props.get(key) == []]
+    orders = props.get('MaterialSlotRenderOrders', [])
+    parameters = props.get('MaterialSlotDynamicParameters', [])
+    if orders == []:orders = [0] * len(names)
+    if parameters == []:parameters = [{'ParamInfos': []}] * len(names)
     _require(isinstance(orders, list) and len(orders) == len(names) and all(type(v) is int and 0 <= v <= 255 for v in orders),
              '材质渲染顺序与原始材质槽不符')
     _require(isinstance(parameters, list) and len(parameters) == len(names), '材质动态参数与原始材质槽不符')
@@ -61,18 +108,18 @@ def read_hair_profile(mesh_export, slots):
         params = []
         for info in parameter['ParamInfos']:
             _require(isinstance(info, dict) and set(info) == {'ParamName', 'SocketName', 'LayerIndex', 'Operation'}, f'{name} 的动态参数字段不受支持')
-            _require(all(isinstance(info[k], str) and _PRINTABLE_NAME.fullmatch(info[k]) for k in ('ParamName', 'SocketName')),
+            _require(all(_is_name(info[k]) for k in ('ParamName', 'SocketName')),
                      f'{name} 的动态参数名或骨骼名无效')
             _require(type(info['LayerIndex']) is int and -1 <= info['LayerIndex'] <= 0x7fffffff and info['Operation'] in _OPERATIONS,
                      f'{name} 的动态参数层级或操作无效')
             params.append(dict(info))
         material_slots.append(dict(slot=name, material=_package(material.get('Material')), render_order=order, params=params))
 
-    settings = props.get('ComponentPreSettings')
-    _require(isinstance(settings, dict) and settings and set(settings).issubset(_COMPONENT_SWITCHES)
+    settings = props.get('ComponentPreSettings', {})
+    _require(isinstance(settings, dict) and set(settings).issubset(_COMPONENT_SWITCHES)
              and all(type(v) is bool for v in settings.values()), 'ComponentPreSettings 与已知头发字段不符')
     manual_sort = props.get('bEnableManualSort')
-    _require(type(manual_sort) is bool, '缺少有效的 bEnableManualSort')
+    _require('bEnableManualSort' in absent or type(manual_sort) is bool, '缺少有效的 bEnableManualSort')
     lods = props.get('LODInfo')
     _require(isinstance(lods, list) and 1 <= len(lods) <= 12, '无效的 LODInfo')
     screens = []
@@ -93,7 +140,12 @@ def read_hair_profile(mesh_export, slots):
     rendering = _package(rendering_ref)
     _require(rendering_ref.get('ObjectName') == f"PhysicsAsset'{rendering.rsplit('/', 1)[-1]}'",
              'RenderingPhysicsAsset 的对象名与其原始包名不符')
-    return dict(screens=screens, cpu_access=cpu_access, rendering=rendering, material_slots=material_slots,
+    lod_sections, flags = _source_sections(mesh_export.get('LODModels'), len(screens), len(names))
+    if flags is not None:
+        for index, row in enumerate(material_slots):
+            row['section_flags'] = flags[index]
+    sampling = read_sampling_profile(props.get('SamplingInfo'), lod_sections, names, _require, _is_name)
+    return dict(absent=absent, empty=empty, screens=screens, cpu_access=cpu_access, rendering=rendering, material_slots=material_slots, sampling=sampling,
                 component_settings={key: settings[key] for key in _COMPONENT_SWITCHES if key in settings}, manual_sort=manual_sort)
 
 
@@ -103,12 +155,16 @@ def hair_slots(plan):
     by_name = {row['slot']: row for row in source}
     by_material = {}
     for row in source:
-        original = by_material.setdefault(row['material'], row)
-        _require((original['render_order'], original['params']) == (row['render_order'], row['params']),
-                 '同一原始材质对应不同的头发渲染设置')
+        by_material.setdefault(row['material'], []).append(row)
     result = []
     for row in plan['slots']:
-        original = by_name.get(row['slot']) or by_material.get(row['material'])
+        original = by_name.get(row['slot'])
+        if original is None:
+            candidates = by_material.get(row['material'], [])
+            original = candidates[0] if candidates else None
+            _require(all(original.get(key) == other.get(key) for other in candidates[1:]
+                         for key in ('render_order', 'params', 'section_flags')),
+                     f'新增槽 {row["slot"]} 的材质对应多个渲染设置不同的原槽，无法确定继承来源')
         _require(original is not None and original['material'] == row['material'], f'无法匹配材质槽 {row["slot"]} 的原始头发设置')
         result.append(original)
     return result
@@ -158,6 +214,7 @@ def verify_hair_profile(a, plan, *, decoded=None):
     from sp54layout import decode, getbody, tags
     from sp_global import _parse_name_batch
     from sp_pack import objecthash
+    from sp_profile import versions
 
     header, names, _, export, _ = getbody(a)
     props, _ = tags(export, names)
@@ -165,23 +222,34 @@ def verify_hair_profile(a, plan, *, decoded=None):
     slots = hair_slots(plan)
     count = len(slots)
     _require([name for name, _ in mesh['slots']] == [s['slot'] for s in plan['slots']], '回读的材质槽与计划不符')
-    orders = _field(props, 'MaterialSlotRenderOrders', ('ArrayProperty', 'ByteProperty'))
+    def optional(key):
+        present = key not in profile.get('absent', ())
+        _require((key in props) == present, f'{key} 的存在性与原始头发不符')
+        return present
+
     expected_orders = [row['render_order'] for row in slots]
-    _require(orders == pack('<I', count) + bytes(expected_orders), '回读的材质渲染顺序不符')
+    if optional('MaterialSlotRenderOrders'):
+        orders = _field(props, 'MaterialSlotRenderOrders', ('ArrayProperty', 'ByteProperty'))
+        expected = [] if 'MaterialSlotRenderOrders' in profile.get('empty', ()) else expected_orders
+        _require(orders == pack('<I', len(expected)) + bytes(expected), '回读的材质渲染顺序不符')
 
-    params = _field(props, 'MaterialSlotDynamicParameters', DYNAMIC_SLOTS)
-    for (fields, _), row in zip(_read_array(params, names, count, tags), slots, strict=True):
-        items = _field(fields, 'ParamInfos', DYNAMIC_PARAMS)
-        actual = [_read_parameters(fields, data, names) for fields, data in _read_array(items, names, len(row['params']), tags)]
-        _require(len(fields) == 1 and actual == row['params'], f'{row["slot"]} 的回读动态参数不符')
+    if optional('MaterialSlotDynamicParameters'):
+        params = _field(props, 'MaterialSlotDynamicParameters', DYNAMIC_SLOTS)
+        dynamic = [] if 'MaterialSlotDynamicParameters' in profile.get('empty', ()) else slots
+        for (fields, _), row in zip(_read_array(params, names, len(dynamic), tags), dynamic, strict=True):
+            items = _field(fields, 'ParamInfos', DYNAMIC_PARAMS)
+            actual = [_read_parameters(fields, data, names) for fields, data in _read_array(items, names, len(row['params']), tags)]
+            _require(len(fields) == 1 and actual == row['params'], f'{row["slot"]} 的回读动态参数不符')
 
-    settings = _field(props, 'ComponentPreSettings', COMPONENT_SETTINGS)
-    fields, end = tags(b'\0' + settings, names)
     expected_settings = profile['component_settings']
-    _require(end == len(settings) + 1 and set(fields) == set(expected_settings), '回读的 ComponentPreSettings 字段不符')
-    for key, value in expected_settings.items():
-        _require(not _field(fields, key, ('BoolProperty',), 16 if value else 0), f'{key} 的布尔值载荷无效')
-    _require(not _field(props, 'bEnableManualSort', ('BoolProperty',), 16 if profile['manual_sort'] else 0), 'bEnableManualSort 的布尔值载荷无效')
+    if optional('ComponentPreSettings'):
+        settings = _field(props, 'ComponentPreSettings', COMPONENT_SETTINGS)
+        fields, end = tags(b'\0' + settings, names)
+        _require(end == len(settings) + 1 and set(fields) == set(expected_settings), '回读的 ComponentPreSettings 字段不符')
+        for key, value in expected_settings.items():
+            _require(not _field(fields, key, ('BoolProperty',), 16 if value else 0), f'{key} 的布尔值载荷无效')
+    if optional('bEnableManualSort'):
+        _require(not _field(props, 'bEnableManualSort', ('BoolProperty',), 16 if profile['manual_sort'] else 0), 'bEnableManualSort 的布尔值载荷无效')
 
     paths, _ = _parse_name_batch(a[header[12]:header[1]])
     rendering = _field(props, 'RenderingPhysicsAsset', ('ObjectProperty',))
@@ -214,6 +282,12 @@ def verify_hair_profile(a, plan, *, decoded=None):
 
     sections = mesh['first']['sections']
     _require([s['mat'] for s in sections] == list(range(count)), 'LOD0 回读的渲染分段顺序不符')
+    section_flags = []
+    for section, row in zip(sections, slots, strict=True):
+        flags = row.get('section_flags')
+        if flags is not None:
+            _require(all(section[key] == value for key, value in flags.items()), f'{row["slot"]} 的回读分段可见性不符')
+        section_flags.append(flags)
     lod_centers = _field(props, 'LODCenterPoints', ('ArrayProperty', 'StructProperty', 'LODCenterPoint', '/Script/Engine'))
     for fields, _ in _read_array(lod_centers, names, len(screens), tags):
         centers = _field(fields, 'SectionCenterPoints', ('ArrayProperty', 'StructProperty', 'SectionCenterPoint', '/Script/Engine'))
@@ -222,6 +296,16 @@ def verify_hair_profile(a, plan, *, decoded=None):
                 value = _field(bounds, key, ('StructProperty', 'Vector3f', '/Script/CoreUObject'), 8)
                 _require(value == pack('<3f', *section[axis]), '回读的分段包围盒与重建网格不符')
 
+    sampling_report = None
+    sampling = profile.get('sampling')
+    if sampling is not None:
+        _require(versions(a).get(NIAGARA_VERSION, (None,))[0] == 1, '回读的 Niagara 网格采样版本不符')
+        data = _field(props, 'SamplingInfo', SAMPLING_TYPES)
+        fields, end = tags(b'\0' + data, names)
+        _require(len(fields) == 2 and end == len(data) + 1, '回读的 SamplingInfo 字段不符')
+        regions = build_sampling_regions(sampling, plan['slots'], slots, sections, mesh['bones'])
+        sampling_report = verify_sampling(fields, regions, len(screens), names, tags, _field, _read_array, _read_name, _require)
+
     return dict(rendering=expected_path, screens=screens, cpu_access=profile['cpu_access'], render_orders=expected_orders, component_settings=expected_settings,
-                manual_sort=profile['manual_sort'], dynamic_parameters=[row['params'] for row in slots],
-                sections_per_lod=[count] * len(screens))
+                manual_sort=profile['manual_sort'], dynamic_parameters=[row['params'] for row in slots], sampling_regions=sampling_report,
+                section_flags=section_flags, sections_per_lod=[count] * len(screens))

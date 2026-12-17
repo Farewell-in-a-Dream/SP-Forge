@@ -5,6 +5,26 @@ import bpy,json,sys
 from mathutils import Matrix
 import numpy as np
 
+def bake_snapshot_mix(obj):
+    """Bake the user's mix, not the editor's pinned key. Only called on the isolated copy."""
+    keys=obj.data.shape_keys
+    if not keys:
+        return
+    obj.show_only_shape_key=False
+    # This is the view-only slider exposed by states.draw_state on profiled meshes.
+    # Identically named keys on ordinary models and user-authored correctives survive.
+    if keys.use_relative and json.loads(obj.get('sp_origin','{}')).get('profile'):
+        from states import TESTKEY
+        preview=keys.key_blocks.get(TESTKEY)
+        if preview is not None and preview!=keys.reference_key:
+            preview.mute=True
+    mix=obj.shape_key_add(name='SP_Bake',from_mix=True)
+    co=np.empty(len(obj.data.vertices)*3,dtype=np.float32)
+    mix.data.foreach_get('co',co)
+    obj.shape_key_clear()
+    obj.data.vertices.foreach_set('co',co)
+
+
 def export():
     snap,out=map(Path,sys.argv[sys.argv.index('--')+1:])
     plan=json.loads((out/"plan.json").read_text(encoding='utf8'))
@@ -12,7 +32,9 @@ def export():
     with bpy.data.libraries.load(str(snap),link=False) as (_,dst):
         dst.objects=[plan["mesh_object"]]
     obj=dst.objects[0]
-    rig=obj.find_armature()
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from skin_weights import apply_snapshot_weights,verify_snapshot_weights,check_armature
+    rig=check_armature(obj)
     for o in (rig,obj):
         bpy.context.scene.collection.objects.link(o)
         o.hide_viewport=False
@@ -26,27 +48,14 @@ def export():
     for mod in list(obj.modifiers):
         if mod.type=='NODES' and mod.node_group and mod.node_group.get("sp_preview_for")==obj["sp_id"]:
             obj.modifiers.remove(mod)
-    if len(obj.modifiers)!=1 or obj.modifiers[0].type!='ARMATURE':
-        raise ValueError('Expected a single Armature modifier')
     # Repair the source snapshot before shape keys and AUTO comparison. A global
     # weight scale must not make otherwise unchanged State islands look edited.
-    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-    from skin_weights import apply_snapshot_weights,plan_weights
-    variant=plan.get('variant') or {}
-    original=None
-    if plan.get('recover_source'):
-        original=(Path(plan['root'])/variant.get('source',plan['character_path']),
-                  variant.get('source_sha256',plan['source_sha256']))
-    weights_report={'source':apply_snapshot_weights(obj,original)}
+    check_armature(obj)
+    weights_report={'source':apply_snapshot_weights(obj)}
     if 'weight_preview' in plan and weights_report['source']!=plan['weight_preview']:
         raise ValueError('快照与导出检查的权重统计不一致，请重新导出')
     rig.data.pose_position='REST'
-    if obj.data.shape_keys:
-        mix=obj.shape_key_add(name='SP_Bake',from_mix=True)
-        co=np.empty(len(obj.data.vertices)*3,dtype=np.float32)
-        mix.data.foreach_get('co',co)
-        obj.shape_key_clear()
-        obj.data.vertices.foreach_set('co',co)
+    bake_snapshot_mix(obj)
     obj.data.update()
     # Resolve source slot identities before replacing materials; clear() resets face indices.
     mesh=obj.data
@@ -61,10 +70,9 @@ def export():
     face_indices=np.array([lookup[f.material_index] for f in mesh.polygons],dtype=np.int32)
     if plan.get('variant'):
         from map_variant import build_variant
-        face_indices,report=build_variant(obj,plan,face_indices)
+        face_indices,report,native_indices=build_variant(obj,plan,face_indices)
         mesh=obj.data
-        if variant['mode']=='AUTO':
-            weights_report['mapped']=apply_snapshot_weights(obj)
+        weights_report['mapped']=apply_snapshot_weights(obj,native_indices=native_indices)
         (out/'mapped.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
         for slot,n in zip(plan['slots'],report['triangles']):
             slot.update(tris=n or 1,placeholder=not n)
@@ -96,7 +104,7 @@ def export():
                     for loop,tex in zip(f.loops,[(0,0),(.01,0),(0,.01)]):loop[layer].uv=tex
         bm.to_mesh(mesh);bm.free();mesh.update()
     # Includes the final mapped mesh and any new placeholder triangles.
-    weights_report['verified_vertices']=plan_weights(obj,allow_repair=False)[0]['vertices']
+    weights_report['verified_vertices']=verify_snapshot_weights(obj)
     (out/'weights.json').write_text(json.dumps(weights_report,indent=2),encoding='utf8')
     print('SP_WEIGHTS',weights_report,flush=True)
     from collections import Counter

@@ -5,7 +5,7 @@ if(Config.HasColors()){
         auto* Field=FindFProperty<FIntProperty>(PanelClass,Color.Hidden);
         return Field?Field->GetPropertyValue_InContainer(UI):-1;
     };
-    auto Matches=[&](const FSPControl& Color,int Id){
+    auto MatchOne=[&](const FSPControl& Color,int Id){
         if(Value(Color)!=Id)return false;
         auto* Badge=Cast<UTextBlock>(UI->GetWidgetFromName(Color.Status));
         if(!Badge||Badge->GetText().ToString()!=Color.Badge(Id))return false;
@@ -20,12 +20,23 @@ if(Config.HasColors()){
         }
         return true;
     };
-    for(const auto& C:Config.Controls)if(C.Route==Config.Local && C.Palette()){
+    auto LocalColor=[&](const FSPControl& C){
+        return C.Palette() && C.Members.ContainsByPredicate([&](int32 I){return Config.Bindings[I].Route==Config.Local;});
+    };
+    auto Matches=[&](const FSPControl& C,int Id){
+        for(int32 I:C.Members){
+            const auto& B=Config.Bindings[I];
+            if(B.Route==Config.Local && !MatchOne(B,Id))return false;
+        }
+        return true;
+    };
+    for(const auto& C:Config.Controls)if(LocalColor(C)){
+        SP_REQUIRE(Config.Controls.FilterByPredicate([&](const auto& D){return D.Key==C.Key;}).Num()==1,"one input and button per palette chord");
         auto* Card=Cast<UButton>(UI->GetWidgetFromName(C.Button));
         SP_REQUIRE(Card && Card->OnClicked.IsBound(),"palette button bound");
         if(Cold){SP_REQUIRE(Matches(C,1),"cold palette restored before any key");}
         const int Start=Value(C);SP_REQUIRE(Start>=0 && Start<C.Images.Num(),"palette index in range");
-        TArray<int> Prior;for(const auto& Other:Config.Controls)if(Other.Route==Config.Local && Other.Palette() && Other.Hidden!=C.Hidden)Prior.Add(Value(Other));
+        TArray<int> Prior;for(const auto& Other:Config.Controls)if(LocalColor(Other) && Other.Hidden!=C.Hidden)Prior.Add(Value(Other));
         const bool Chord=C.Key.Contains(TEXT("+"));
         if(Chord && !Config.Controls.ContainsByPredicate([&](const auto& O){return !O.Key.Contains(TEXT("+")) && SPPhysical(O.Key)==SPPhysical(C.Key);}) && SPPhysical(Config.PanelKey)!=SPPhysical(C.Key)){
             SimInput->SetTestKey(FKey(*SPPhysical(C.Key)),true);Advance();
@@ -43,13 +54,13 @@ if(Config.HasColors()){
         if(C.SplitBase()){
             SP_REQUIRE(Matches(C,Start),"synchronized front and back cycle with separate originals");
         }
-        int P=0;for(const auto& Other:Config.Controls)if(Other.Route==Config.Local && Other.Palette() && Other.Hidden!=C.Hidden){
+        int P=0;for(const auto& Other:Config.Controls)if(LocalColor(Other) && Other.Hidden!=C.Hidden){
             SP_REQUIRE(Value(Other)==Prior[P] && (!Prior[P] || Matches(Other,Prior[P])),"other material instance unchanged");++P;
         }
         for(int K=0;K<C.Images.Num() && Value(C)!=1;++K){Card->OnClicked.Broadcast();Advance();}
         auto* Data=UGameplayStatics::LoadGameFromSlot(Config.SaveSlot(),0);
         auto* Field=Data?FindFProperty<FIntProperty>(Data->GetClass(),C.SaveField):nullptr;
-        SP_REQUIRE(Field && Field->GetPropertyValue_InContainer(Data)==1 && Matches(C,1),"palette choice persisted by instance");
+        SP_REQUIRE(Field && Field->GetPropertyValue_InContainer(Data)==1 && Matches(C,1),"palette choice persisted by group");
     }
     UE_LOG(LogTemp,Display,TEXT("SP_VERIFY COLORS DONE"));
 }

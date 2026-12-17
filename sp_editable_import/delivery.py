@@ -89,19 +89,31 @@ def front_color(textures):
     primary=next((v for v in paths.values() if v),'')
     return primary,[k for k,v in paths.items() if primary and v==primary]
 
-def texture_refs(layout,slots,*,bound_only=False,required=()):
+def _material_textures(file):
+    with file.open('rb') as stream:
+        data=stream.read(32*1024**2)
+    require(len(data)<32*1024**2,'材质 JSON 过大 '+file.name)
+    data=json.loads(data)
+    textures=data.get('Textures') if isinstance(data,dict) else None
+    return textures if isinstance(textures,dict) else None
+
+def texture_refs(layout,slots,*,bound_only=False,required=(),notices=None):
     found={};allowed='/Game/ArtRes/CharRes/Hero/'+layout['character']+'/'
+    unavailable_materials=[];missing_pngs=set()
     for mi in sorted({s['material_path'] for s in slots}):
         if not mi.startswith(allowed):continue
         f=local(layout,mi,'.json')
-        if not f.is_file():continue
-        require(f.stat().st_size<32*1024**2,'材质 JSON 过大')
-        data=json.loads(f.read_text(encoding='utf-8-sig'));data=data.get('Textures',{}) if isinstance(data,dict) else {}
-        for param,ref in data.items():
+        textures=_material_textures(f) if f.is_file() else None
+        if textures is None:
+            unavailable_materials.append(mi)
+            continue
+        for param,ref in textures.items():
             pkg=texture_package(ref)
             if not pkg.startswith(allowed) or '/Textures/' not in pkg:continue
             f=local(layout,pkg,'.png')
-            if not f.is_file():continue
+            if not f.is_file():
+                missing_pngs.add(pkg)
+                continue
             kind='normal' if pkg.lower().endswith('_n') or 'normal' in param.lower() else ('color' if pkg.lower().endswith(('_d','_e','_bc')) or param in COLOR_PARAMS else 'masks')
             if pkg not in found:found[pkg]=dict(package=pkg,relative=f.relative_to(layout['root']).as_posix(),kind=kind,sha256=digest(f))
             elif kind!='masks':found[pkg]['kind']=kind
@@ -124,13 +136,17 @@ def texture_refs(layout,slots,*,bound_only=False,required=()):
         row['input_size']=[width,height]
         if width*height<256*256:row['skip']='像素总数小于 256×256，沿用游戏原图'
         else:row.update(texture_format(png,row['kind']))
+    if notices is not None:
+        if unavailable_materials:
+            notices.append(f'{len(unavailable_materials)} 个材质实例缺少可用 JSON，未收录的贴图沿用游戏原图')
+        if missing_pngs:
+            notices.append(f'{len(missing_pngs)} 张材质引用贴图缺少本地 PNG，沿用游戏原图')
     return found
 
 def color_binding(layout,mi):
     f=local(layout,mi,'.json')
-    require(f.is_file() and f.stat().st_size<32*1024**2,'缺少材质实例 JSON '+f.name)
-    data=json.loads(f.read_text(encoding='utf-8-sig'))
-    textures=data.get('Textures',{}) if isinstance(data,dict) else {}
+    require(f.is_file(),'缺少材质实例 JSON '+f.name)
+    textures=_material_textures(f)
     pkg,params=front_color(textures)
     require(pkg,'该实例未提供 BaseMap 或 PM_Diffuse，无法添加底色配色 '+f.stem)
     png=local(layout,pkg,'.png')
@@ -147,6 +163,40 @@ def color_binding(layout,mi):
 
 def base_map(layout,mi):
     return color_binding(layout,mi)[:2]
+
+def control_groups(rows, panel_key):
+    """One button per chord. Each palette keeps its own ordered texture bindings."""
+    groups={}
+    def describe(c):return c.get('material',c['label']).rsplit('/',1)[-1]
+    for c in rows:
+        key=c['key']; color=c.get('kind')=='texture'
+        require(valid_key(key) and key!=panel_key,'面板键与控件键冲突 '+key+' · '+describe(c))
+        if color:require(len(c['images'])>=2,'配色必须包含原图和至少一张新图 '+describe(c))
+        group=groups.setdefault(key,[])
+        if group:
+            first=group[0]
+            require(color and first.get('kind')=='texture','组合键冲突 '+key+' · '+describe(first)+' / '+describe(c)+'，仅配色之间可以共用热键')
+            a,b=len(first['images']),len(c['images'])
+            require(a==b,f'配色键 {key} 档数不同（含原图） · {describe(first)} {a} 档 / {describe(c)} {b} 档')
+        group.append(c)
+    require(len(groups)<=32,'合并后的面板最多支持 32 组切换')
+    return groups
+
+def job_control_groups(plans):
+    """Each independent mesh owns its keys. A shared State host counts only once."""
+    groups={};owner={};panel=None
+    for p in plans:
+        if not p['controls'] or p.get('reuse_host'):continue
+        mesh=p['object']
+        if panel is None:panel=p['panel_key']
+        require(panel==p['panel_key'],'同一角色的部件蓝图需使用相同面板键 '+panel)
+        for key,rows in control_groups(p['controls'],panel).items():
+            def title(row):return row.get('material',row['label']).rsplit('/',1)[-1]
+            if key in owner:
+                raise ValueError(f'不同网格不能共用热键 {key} · {owner[key]}（{title(groups[key][0])}） / {mesh}（{title(rows[0])}）')
+            owner[key]=mesh;groups[key]=rows
+    require(len(groups)<=32,'合并后的面板最多支持 32 组切换')
+    return groups
 
 def palette_packages(control):
     yield from control.get('images',())
@@ -178,8 +228,7 @@ def include_colors(plans):
             if not mi.startswith('/Game/ArtRes/CharRes/Hero/'+layout['character']+'/'):continue
             f=local(layout,mi,'.json')
             if not f.is_file():continue
-            data=json.loads(f.read_text(encoding='utf-8-sig'))
-            for k,v in (data.get('Textures',{}) if isinstance(data,dict) else {}).items():
+            for k,v in (_material_textures(f) or {}).items():
                 if k not in COLOR_PARAMS and not k.startswith('T_'):reserved.add(texture_package(v))
         for pkg in sorted(required):
             png=local(layout,pkg,'.png');spec=rows.get(pkg)
@@ -191,12 +240,14 @@ def include_colors(plans):
     for plan in plans:plan['textures']=[]
     plans[0]['textures']=list(rows.values())
 
-def texture_changes(meta,mode,skipped=None,controls=()):
+def texture_changes(meta,mode,skipped=None,controls=(),*,notices=None):
     required={image for c in controls for image in palette_packages(c)}
-    require(not required or mode!='NONE','已配置配色，请选择完整打包或仅改动')
+    require(not required or mode!='NONE','已配置配色，请选择包含贴图的打包模式')
     if mode=='NONE':return []
-    base=meta['texture_baseline'];now=texture_refs(meta['layout'],meta['slots'],bound_only=mode=='BOUND',required=required);diff=[]
-    if mode!='BOUND':
+    base=meta['texture_baseline'];bound=mode=='BOUND'
+    now=texture_refs(meta['layout'],meta['slots'],bound_only=bound,required=required,notices=notices if bound else None)
+    diff=[]
+    if not bound:
         for pkg in base:
             if base[pkg].get('skip'):continue
             require(pkg in now,'导入时存在的贴图已缺失，请还原或选择不打包贴图 '+pkg.rsplit('/',1)[1])
@@ -205,32 +256,41 @@ def texture_changes(meta,mode,skipped=None,controls=()):
             if skipped is not None:skipped.append(row)
             continue
         if mode in ('ALL','BOUND') or pkg in required or any(base.get(pkg,{}).get(k)!=row[k] for k in ('sha256','pixel_format','srgb')):diff.append(row)
+    if notices is not None:
+        if bound and not diff:
+            notices.append('所选部件没有可打包的贴图，沿用游戏原图')
+        elif mode=='ALL':
+            notices.append('完整打包扫描整个角色目录的贴图')
     return diff
 
-def profile(meta):
+def profile(meta, *, candidate=None):
     pkg=meta['package']; layout=meta['layout']; sk=meta.get('skeleton');extra=meta.get('extra_refs',{})
-    if meta.get('profile') and layout['character']=='Munin' and re.fullmatch('SK_MuninDefault_C_(State01_)?Body01',meta['name']):
+    if not meta.get('source') and meta.get('profile') and layout['character']=='Munin' and re.fullmatch('SK_MuninDefault_C_(State01_)?Body01',meta['name']):
         sk=pkg.replace('_State01_Body01','_Body01')+'_Skeleton'
         return dict(skeleton=sk,phys=pkg+'_PhysicsAsset',shadow=pkg+'_Physics_Shadow',rendering=pkg+'_Physics_Rendering',
                     post='/Game/LogicRes/DevelopGame/CharacterComponents/Base/AnimBP/PABP/SP_PABP_Munin',screens=DEFAULT_SCREENS)
-    require(meta.get('source') and meta['slot_source'] and meta['slot_basis']!='仅导出段','请在 .uemodel 旁补齐同名 SkeletalMesh 属性 JSON，再点导出检查即可自动补读')
+    require(meta.get('source') and meta['slot_source'] and meta['slot_basis']!='仅导出段',
+            '请在 .uemodel 旁补齐同名 SkeletalMesh 属性 JSON（.json、.props.json 或 .uasset.json），再点导出检查')
     refs=dict(skeleton=sk,phys=meta.get('physics'),shadow=extra.get('shadow'),rendering=extra.get('rendering'),post=meta.get('post_process'))
     hair=None
-    if re.search(r'_Hair[0-9]*$',meta['name'],re.I):
-        from .sidecar import _load_candidate, _select_mesh, sidecar_paths, read_sidecar
-        from .pipeline.hair_profile import read_hair_profile
+    from .pipeline.hair_profile import is_hair_name,read_hair_profile
+    if is_hair_name(meta['name']):
+        from .sidecar import sidecar_paths, read_sidecar
         model=Path(layout['root'])/layout['character_path']
         path=Path(meta['source'])
         require(path in sidecar_paths(model) and path.resolve().parent==model.parent,'头发属性必须在源网格旁')
-        document,error=_load_candidate(path);require(document is not None,error or '找不到头发网格属性 JSON')
-        record,error=_select_mesh(document,model.stem);require(record is not None,error)
+        if candidate is None:
+            candidate=read_sidecar(model,0,pkg,include_record=True)
+        require(candidate.get('source') and Path(candidate['source'])==path,'找不到已绑定的头发属性 JSON')
+        require(not meta.get('sidecar_sha256') or candidate['sidecar_sha256']==meta['sidecar_sha256'],
+                '头发属性 JSON 在预检时已变化，请重新检查')
+        record=candidate['mesh_record']
         props=record.get('Properties',record)
-        if 'MaterialSlotDynamicParameters' in props or not all(refs.values()):
+        if any(k in props for k in ('MaterialSlotDynamicParameters','MaterialSlotRenderOrders','ComponentPreSettings','SamplingInfo','bEnableManualSort')) or not all(refs.values()):
             hair=read_hair_profile(record,[row['name'] for row in meta['slots']])
             require(hair and hair['rendering']==refs['rendering'] and hair['screens']==extra.get('screens'),'头发属性与已导入网格不一致')
             require([row['material'] for row in hair['material_slots']]==[s['material_path'] for s in meta['slots']], '头发的材质路径已变化')
-            current=read_sidecar(model,0,pkg)
-            require(current['source']==str(path) and current['skeleton']==sk and current.get('package')==pkg and current['extra_refs']==extra,
+            require(candidate['skeleton']==sk and candidate.get('package')==pkg and candidate['extra_refs']==extra,
                     '头发骨架、资源引用或 LOD 属性已变化，请核对导入源')
             require(not any(k in props or k in record for k in ('PhysicsAsset','Physics','ShadowPhysicsAsset','PostProcessAnimBlueprint','PostProcessAnimationBlueprint','PostProcessAnimInstance'))
                     and not any(refs[k] for k in ('phys','shadow','post')), '该头发的物理或后处理配置与已验证结构不同')

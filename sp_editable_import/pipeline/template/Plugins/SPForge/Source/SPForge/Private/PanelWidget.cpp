@@ -164,13 +164,14 @@ void BuildWidgetTree(UWidgetTree& Tree)
         auto* Stack=Tree.ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(),Name(TEXT("Stack")));
         Line->AddChildToHorizontalBox(Stack)->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
         auto* Caption=MakeText(Tree,Name(TEXT("Title")),*C.Title,14.f,Ivory,Bold);
+        if(C.Outfit())Caption->bIsVariable=true;
         Caption->SetTextOverflowPolicy(ETextOverflowPolicy::Ellipsis);
         Stack->AddChildToVerticalBox(Caption);
         Stack->AddChildToVerticalBox(MakeText(Tree,Name(TEXT("Shortcut")),*C.Key,10.f,Muted,Bold,55))->SetPadding(FMargin(0,2,0,0));
         auto* Badge=Tree.ConstructWidget<UBorder>(UBorder::StaticClass(),Name(TEXT("Badge")));
         Badge->SetBrush(FSlateRoundedBoxBrush(BadgeFill,6.f,Frame,1.f));Badge->SetPadding(FMargin(8,4));
         Badge->SetVisibility(ESlateVisibility::HitTestInvisible);
-        auto* StatusLabel=MakeText(Tree,C.Status,C.Palette()?*C.Badge(0):TEXT("ON"),11.f,C.Palette()?FLinearColor::FromSRGBColor(FColor(255,202,137)):Mint,Bold,45);StatusLabel->bIsVariable=true;
+        auto* StatusLabel=MakeText(Tree,C.Status,C.Indexed()?*C.Badge(0):TEXT("ON"),11.f,C.Indexed()?FLinearColor::FromSRGBColor(FColor(255,202,137)):Mint,Bold,45);StatusLabel->bIsVariable=true;
         Badge->SetContent(StatusLabel);Line->AddChildToHorizontalBox(Badge)->SetVerticalAlignment(VAlign_Center);
     }
     auto* Stats=MakeText(Tree,TEXT("SPMetrics"),TEXT(""),11.f,Mint,Regular,45);
@@ -263,7 +264,7 @@ UClass* SPBuildPanel()
     FEdGraphPinType NumberType;NumberType.PinCategory=UEdGraphSchema_K2::PC_Int;
     for(const auto& C:SPSettings().Controls)
         if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Request,BooleanType,TEXT("false"))||
-           !FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Hidden,C.Palette()?NumberType:BooleanType,C.Palette()?TEXT("0"):TEXT("false")))return nullptr;
+           !FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Hidden,C.Indexed()?NumberType:BooleanType,C.Indexed()?TEXT("0"):TEXT("false")))return nullptr;
     if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,TEXT("bIsMovingPanel"),BooleanType,TEXT("false")) ||
        !FBlueprintEditorUtils::AddMemberVariable(Blueprint,CloseRequestName,BooleanType,TEXT("false")) || !CompilePanel(*Blueprint))return nullptr;
     int32 RowY=0;

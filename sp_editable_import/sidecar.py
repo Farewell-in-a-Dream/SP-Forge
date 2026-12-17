@@ -1,16 +1,17 @@
 """Read the optional FModel properties export next to a UEModel file."""
 
+import hashlib
 import json
 import stat
 from pathlib import Path
 
 
 MAX_JSON_BYTES = 32 * 1024 * 1024
-MISSING_JSON = "没有找到同名属性 .json 或 .props.json，已跳过属性导入。"
+MISSING_JSON = "没有找到同名属性 .json、.props.json 或 .uasset.json，已跳过属性导入。"
 
 
 def sidecar_paths(model_path):
-    return tuple(model_path.with_suffix(suffix) for suffix in (".json", ".props.json"))
+    return tuple(model_path.with_suffix(suffix) for suffix in (".json", ".props.json", ".uasset.json"))
 
 
 def sidecar_stamp(model_path):
@@ -23,7 +24,7 @@ def sidecar_stamp(model_path):
         except OSError:
             stamps.append((path,))
         else:
-            stamps.append((path, info.st_mtime_ns, info.st_size, info.st_ino))
+            stamps.append((path, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino, info.st_mode))
     return tuple(stamps)
 
 
@@ -203,7 +204,7 @@ def _slot(entry):
     }
 
 
-def _load_candidate(path):
+def _candidate_bytes(path):
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -224,12 +225,26 @@ def _load_candidate(path):
 
     if len(raw) > MAX_JSON_BYTES:
         return None, "属性 JSON 超过 32 MiB 的读取上限。"
+    return raw, ""
+
+
+def sidecar_hash(path):
+    raw, _ = _candidate_bytes(path)
+    return hashlib.sha256(raw).hexdigest() if raw is not None else ""
+
+
+def _load_candidate(path, *, evidence=None):
+    raw, error = _candidate_bytes(path)
+    if raw is None:
+        return None, error
     try:
         document = json.loads(raw)
     except (ValueError, RecursionError):
         return None, "属性 JSON 无法解析，请检查导出的文件格式。"
     if document is None:
         return None, "属性 JSON 的顶层需要是导出对象或数组。"
+    if evidence is not None:
+        evidence["sidecar_sha256"] = hashlib.sha256(raw).hexdigest()
     return document, ""
 
 
@@ -262,10 +277,11 @@ def _lod_sections(record, lod_info, lod_index):
     return rows
 
 
-def read_sidecar(model_path: Path, lod_index=0, expected_package="") -> dict:
+def read_sidecar(model_path: Path, lod_index=0, expected_package="", *, include_record=False) -> dict:
     """Return normalized optional metadata for one UEModel export."""
     result = {
         "source": "",
+        "sidecar_sha256": "",
         "slots": [],
         "skeleton": "",
         "physics": "",
@@ -280,7 +296,8 @@ def read_sidecar(model_path: Path, lod_index=0, expected_package="") -> dict:
         return result
 
     for path in sidecar_paths(model_path):
-        document, error = _load_candidate(path)
+        evidence = {}
+        document, error = _load_candidate(path, evidence=evidence)
         if error:
             warnings.append(f"{path.name}：{error}")
             continue
@@ -318,6 +335,7 @@ def read_sidecar(model_path: Path, lod_index=0, expected_package="") -> dict:
             'screens':screens}
         result.update(
             source=str(path),
+            sidecar_sha256=evidence["sidecar_sha256"],
             slots=slots,
             skeleton=_first(_asset_package, _values(record, "Skeleton")),
             physics=_first(_asset_package, _values(record, "PhysicsAsset", "Physics")),
@@ -328,6 +346,8 @@ def read_sidecar(model_path: Path, lod_index=0, expected_package="") -> dict:
             package=package,
             lod_sections=_lod_sections(record, lod_info, lod_index),
         )
+        if include_record:
+            result["mesh_record"] = record
         return result
 
     if not warnings:

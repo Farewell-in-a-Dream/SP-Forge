@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "sp_editable_import"
-version = "1.0.0"
+version = "1.3.3"
 name = "SP Forge - Silver Palace"
 tagline = "Edit UEFormat meshes and build Silver Palace character mods"
 maintainer = "SP Blender Tools"

@@ -9,7 +9,8 @@ import bpy
 
 from . import bridge
 from .delivery import require, valid_pkg
-from .sidecar import MISSING_JSON, long_package, read_sidecar, sidecar_paths, sidecar_stamp
+from .pipeline.hair_profile import is_hair_name
+from .sidecar import long_package, read_sidecar, sidecar_hash, sidecar_paths, sidecar_stamp
 
 
 def _has_slots(meta):
@@ -34,26 +35,22 @@ def _known_ref(key, value):
 def pending(meta):
     if not _has_slots(meta):
         return True
-    if meta.get('profile') and meta['layout']['character'] == 'Munin':
-        return False
     refs = _profile_refs(meta)
     # Rendering-only hair has no native post-process, physics or shadow reference.
     # The export check reads its source profile directly, including old .blends.
-    if '_Hair' in meta['name'] and not any(refs[k] for k in ('physics','shadow','post_process')):
+    if is_hair_name(meta['name']) and not any(refs[k] for k in ('physics','shadow','post_process')):
         return not all(_known_ref(k, refs[k]) for k in ('skeleton','rendering','screens'))
     return not all(_known_ref(key, value) for key, value in refs.items())
 
 
-def _can_complete_profile(meta, candidate):
+def _check_confirmed_refs(meta, candidate):
     before, after = _profile_refs(meta), _profile_refs(candidate)
-    known = {key for key, value in before.items() if _known_ref(key, value)}
-    if not any(key not in known and _known_ref(key, value) for key, value in after.items()):
-        return False
-    for key in known:
-        same = before[key] == after[key] if key == 'screens' else (
-            long_package(before[key]).casefold() == long_package(after[key]).casefold())
+    for key, old in before.items():
+        if not _known_ref(key, old):
+            continue
+        new = after[key]
+        same = old == new if key == 'screens' else long_package(old).casefold() == long_package(new).casefold()
         require(same, '新 JSON 中已有的资源引用或 LOD 属性发生变化 '+key)
-    return True
 
 
 def _pairs(previous, slots):
@@ -173,20 +170,25 @@ def _write(updates):
 
 def refresh_metadata(obj, meta):
     """Called after verification of the existing manifest and UEModel source."""
-    if not pending(meta):
-        return meta
+    has_slots = _has_slots(meta)
     path = Path(meta['file'])
     stamp = sidecar_stamp(path)
     if not stamp:
+        require(not has_slots, '已绑定的 SkeletalMesh 属性 JSON 已丢失，请恢复该文件')
         return meta
 
-    candidate = read_sidecar(path, meta['lod_index'], meta['package'])
+    candidate = read_sidecar(path, meta['lod_index'], meta['package'], include_record=True)
     require(candidate['source'], '；'.join(candidate['warnings']))
-    has_slots = _has_slots(meta)
-    if has_slots and not _can_complete_profile(meta, candidate):
+    source = Path(candidate['source'])
+    if has_slots:
+        require(source == Path(meta['source']), '已绑定的 SkeletalMesh 属性 JSON 已丢失或读取优先级发生变化')
+    fingerprint = candidate['sidecar_sha256']
+    require(stamp == sidecar_stamp(path), 'SkeletalMesh 属性 JSON 正在变化，请待导出完成后重试')
+    if has_slots and meta.get('sidecar_sha256') == fingerprint:
         return meta
+
     require(obj.mode == 'OBJECT' and not obj.library and not obj.override_library,
-            '请在可编辑网格的物体模式下补读 SkeletalMesh JSON')
+            '请在可编辑网格的物体模式下刷新 SkeletalMesh 属性 JSON')
     name, version, model, digest = bridge.read_model(path, meta['scale'])
     require((name, version, digest) == (meta['name'], meta['ueformat'], meta['sha256']),
             '原始 uemodel 已变化，无法安全补读 SkeletalMesh JSON')
@@ -201,28 +203,32 @@ def refresh_metadata(obj, meta):
     slots, _, basis = bridge.map_slots(model.lods[index], candidate, warnings, strict=True)
     for slot in slots:
         valid_pkg(slot['material_path'])
-    pairs = _pairs(meta['slots'], slots)
     updates = []
-    if has_slots:
-        require(len(pairs) == len(slots) and all(
+    if has_slots or meta.get('slot_basis') == '按已核对的源文件匹配':
+        require(len(meta['slots']) == len(slots) and all(
             all(old[field] == new[field] for field in ('index', 'name', 'sections')) and
-            old['material_path'].casefold() == new['material_path'].casefold() for old, new in pairs),
-            '新 JSON 改变了已确认的原槽，无法安全补齐资源引用')
+            old['material_path'].casefold() == new['material_path'].casefold()
+            for old, new in zip(meta['slots'], slots)), '新 JSON 改变了已确认的原槽，无法安全刷新')
+        slots = meta['slots']
     else:
+        pairs = _pairs(meta['slots'], slots)
         updates = _material_updates(obj, pairs) + _instance_updates(obj, pairs, slots)
-    prior_json_messages = ('属性 JSON', '属性槽和导出段', 'SkeletalMesh 属性 JSON',
+    prior_json_messages = ('没有找到同名属性', '属性 JSON', '属性槽和导出段', 'SkeletalMesh 属性 JSON',
                            '存在重复材质引用', *(p.name+'：' for p in sidecar_paths(path)))
-    warnings += [w for w in meta['warnings'] if w != MISSING_JSON and not w.startswith(prior_json_messages)]
-    refreshed = dict(meta, source=candidate['source'], skeleton=candidate['skeleton'] or skeleton or meta['skeleton'],
+    warnings += [w for w in meta['warnings'] if not w.startswith(prior_json_messages)]
+    refreshed = dict(meta, source=candidate['source'], sidecar_sha256=fingerprint,
+                     skeleton=candidate['skeleton'] or skeleton,
                      physics=candidate['physics'], post_process=candidate['post_process'],
-                     extra_refs=candidate['extra_refs'], warnings=warnings)
+                     extra_refs=candidate['extra_refs'], warnings=warnings,
+                     slot_source=candidate['slots'], slots=slots, slot_basis=basis)
     if has_slots:
+        _check_confirmed_refs(meta, refreshed)
+    if not pending(refreshed):
         from .delivery import profile
-        profile(refreshed)
-    else:
-        refreshed.update(slot_source=candidate['slots'], slots=slots, slot_basis=basis)
+        profile(refreshed, candidate=candidate)
     manifest = json.dumps(refreshed, ensure_ascii=False, separators=(',', ':'))
-    require(stamp == sidecar_stamp(path), 'SkeletalMesh JSON 正在变化，请待导出完成后重试')
+    require(sidecar_hash(source) == fingerprint and stamp == sidecar_stamp(path),
+            'SkeletalMesh 属性 JSON 正在变化，请待导出完成后重试')
     updates.extend([(obj, 'sp_origin', manifest),
                     (obj, 'sp_manifest_digest', hashlib.sha256(manifest.encode()).hexdigest())])
     _write(updates)
@@ -240,7 +246,7 @@ def warning_for(obj):
 
 
 def observe(obj, *, force=False):
-    """Watch pending objects without rereading model data on each editor tick."""
+    """Check for late or changed sidecars when their file metadata changes."""
     from .delivery import validate_source
 
     manifest_id = obj.get('sp_manifest_digest')
@@ -251,15 +257,16 @@ def observe(obj, *, force=False):
     last, previous, warning = _observed.get(key, (0, (), ''))
     if not force and previous and previous[0] == manifest_id and now - last < 2:
         return warning
-    signature = (manifest_id,)
+    signature = (manifest_id, ())
     try:
         meta = json.loads(obj['sp_origin'])
-        if pending(meta):
-            signature += sidecar_stamp(Path(meta['file']))
-        if len(signature) <= 1:
-            warning = ''
-        elif force or signature != previous:
+        stamp = sidecar_stamp(Path(meta['file']))
+        signature = (manifest_id, stamp)
+        if force or ((stamp or meta.get('source')) and signature != previous):
             validate_source(obj)
+            signature = (obj.get('sp_manifest_digest'), stamp)
+            warning = ''
+        elif not stamp and not meta.get('source'):
             warning = ''
     except (ValueError, RuntimeError, TypeError, AttributeError, KeyError, ReferenceError, OSError) as exc:
         warning = str(exc)

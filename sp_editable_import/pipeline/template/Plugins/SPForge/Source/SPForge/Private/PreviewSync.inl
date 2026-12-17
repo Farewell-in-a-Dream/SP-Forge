@@ -8,6 +8,12 @@ static const FName ScanName(TEXT("SPDiscover"));
 static const FName ApplyName(TEXT("SPApply"));
 static const FName DirtyName(TEXT("SPRefresh"));
 static const FName DelayName(TEXT("SPAge"));
+static const FName PartTargets(TEXT("SPPartTargets"));
+static const FName PartActors(TEXT("SPPartActors"));
+static const FName PartRemaining(TEXT("SPPartRemaining"));
+static const FName NextPartScan(TEXT("SPNextPartScan"));
+static const FName AttachParents(TEXT("SPAttachParents"));
+static const FName AttachChildren(TEXT("SPAttachChildren"));
 static const FName BodyCount(TEXT("SPBody"));
 static const FName AltCount(TEXT("SPAlt"));
 static const FName CopyCount(TEXT("SPCopies"));
@@ -44,7 +50,7 @@ PPin SameAsset(FPanelGraph& G,PPin Path,const FString& Package,int X,int Y){
     return Test->GetReturnValuePin();
 }
 PPin MatchesRoute(FPanelGraph& G,PPin Mesh,const FSPRoute& R,int X,int Y){
-    const auto& C=SPSettings().Controls[R.First];
+    const auto& C=SPSettings().FirstBinding(R);
     auto* Slot=G.Call(UPrimitiveComponent::StaticClass(),TEXT("GetMaterialIndex"),X,Y,Mesh);
     G.Default(Slot,TEXT("MaterialSlotName"),*C.FirstSlot);
     auto* Match=G.Math(TEXT("EqualEqual_IntInt"),Slot->GetReturnValuePin(),X+1,Y,nullptr,*FString::FromInt(C.Slots[0]));
@@ -91,32 +97,92 @@ PPin LiveBranch(FPanelGraph& G,PPin In,PPin Mesh,int X,int Y,PPin* Miss=nullptr)
     if(Miss){auto* Either=G.Sequence(Exists->GetElsePin(),X+6,Y+2);G.Link(Live->GetElsePin(),Either->GetExecPin());*Miss=Either->GetThenPinGivenIndex(0);}
     return Live->GetThenPin();
 }
-void Remember(FPanelGraph& G,PPin In,PPin Mesh,int X,int Y){
+void Remember(FPanelGraph& G,PPin In,PPin Mesh,int X,int Y,bool AdditionalPart=false){
     // Only run the full layout checks after a fast match against any family.
     PPin Fast=nullptr;int N=0;
     for(const auto& R:SPSettings().Routes){
         auto* Check=G.Call(UPrimitiveComponent::StaticClass(),TEXT("GetMaterialIndex"),X,Y+1+N,Mesh);
-        const auto& C=SPSettings().Controls[R.First];G.Default(Check,TEXT("MaterialSlotName"),*C.FirstSlot);
+        const auto& C=SPSettings().FirstBinding(R);G.Default(Check,TEXT("MaterialSlotName"),*C.FirstSlot);
         auto* Test=G.Math(TEXT("EqualEqual_IntInt"),Check->GetReturnValuePin(),X+1,Y+1+N,nullptr,*FString::FromInt(C.Slots[0]));
         Fast=Fast?G.Math(TEXT("BooleanOR"),Fast,X+2,Y+1+N,Test):Test;++N;
     }
-    auto* Candidate=G.Branch(In,Fast,X+2,Y);
+    auto* Owner=G.Call(UActorComponent::StaticClass(),TEXT("GetOwner"),X-1,Y-3,Mesh)->GetReturnValuePin();
+    auto* TestOwner=G.Branch(In,Fast,X+2,Y);
+    auto* ValidOwner=G.Branch(TestOwner->GetThenPin(),G.Valid(Owner,X,Y-3),X+1,Y-3);
+    auto* Hidden=G.Read(Owner,AActor::StaticClass(),TEXT("bHidden"),X+2,Y-3);
+    auto* Candidate=G.Branch(ValidOwner->GetThenPin(),G.Math(TEXT("Not_PreBool"),Hidden,X+3,Y-3),X+4,Y-3);
     auto* Ok=G.Branch(Candidate->GetThenPin(),Eligible(G,Mesh,X+3,Y+1),X+8,Y);
-    auto* Add=G.Array(TEXT("Array_AddUnique"),G.Get(ListName,X+8,Y-1),X+9,Y);
-    G.Link(Mesh,Add->FindPinChecked(TEXT("NewItem")));auto* Done=G.Run(Ok->GetThenPin(),Add);
+    auto* List=G.Get(AdditionalPart?PartTargets:ListName,X+8,Y-1);
+    auto* Add=G.Array(TEXT("Array_AddUnique"),List,X+9,Y);
+    G.Link(Mesh,Add->FindPinChecked(TEXT("NewItem")));
+    if(AdditionalPart){
+        auto* Known=G.Array(TEXT("Array_Contains"),List,X+9,Y+1);
+        G.Link(Mesh,Known->FindPinChecked(TEXT("ItemToFind")));
+        auto* New=G.Branch(Ok->GetThenPin(),Known->GetReturnValuePin(),X+10,Y);
+        G.Set(G.Run(New->GetElsePin(),Add),DirtyName,X+11,Y,nullptr,TEXT("true"));
+        return;
+    }
+    auto* Done=G.Run(Ok->GetThenPin(),Add);
     auto* First=G.Branch(Done,G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPPreferred"),X+9,Y-2),X+10,Y-2,nullptr,TEXT("0")),X+11,Y);
     auto* Active=LiveBranch(G,First->GetThenPin(),Mesh,X+12,Y);
     G.Set(Active,TEXT("SPPreferred"),X+18,Y,Add->GetReturnValuePin());
 }
+
+void RememberActorMeshes(FPanelGraph& G,PPin In,PPin Actor,int X,int Y,bool AdditionalPart=false){
+    auto* Comps=G.Call(AActor::StaticClass(),TEXT("K2_GetComponentsByClass"),X,Y-1,Actor);
+    GetDefault<UEdGraphSchema_K2>()->TrySetDefaultObject(*Comps->FindPinChecked(TEXT("ComponentClass")),USkeletalMeshComponent::StaticClass());
+    auto* Stored=G.Set(In,TEXT("SPComponents"),X+1,Y,Comps->GetReturnValuePin());
+    EachPeer(G,Stored,G.Get(TEXT("SPComponents"),X+1,Y-2),TEXT("SPCompI"),X+2,Y,[&](PPin Step,PPin Item){
+        auto* As=G.AsMesh(Step,Item,X+8,Y);
+        Remember(G,As->GetValidCastPin(),As->GetCastResultPin(),X+9,Y,AdditionalPart);
+    });
+}
+
+void RememberAnchor(FPanelGraph& G,PPin In,PPin Target){
+    auto* Seq=G.Sequence(In,5,-4);
+    Remember(G,Seq->GetThenPinGivenIndex(0),Target,6,-5);
+    auto* Owner=G.Call(UActorComponent::StaticClass(),TEXT("GetOwner"),6,-7,Target)->GetReturnValuePin();
+    auto* HasOwner=G.Branch(Seq->GetThenPinGivenIndex(1),G.Valid(Owner,7,-7),8,-7);
+    auto* Related=G.Sequence(HasOwner->GetThenPin(),9,-7);
+    RememberActorMeshes(G,Related->GetThenPinGivenIndex(0),Owner,10,-8);
+
+    // The attachment tree crosses Actor boundaries, including ChildActor roots.
+    auto* Root=G.Call(AActor::StaticClass(),TEXT("K2_GetRootComponent"),10,-12,Owner)->GetReturnValuePin();
+    auto* HasRoot=G.Branch(Related->GetThenPinGivenIndex(1),G.Valid(Root,11,-12),12,-11);
+    auto* Parents=G.Call(USceneComponent::StaticClass(),TEXT("GetParentComponents"),13,-11,Root);
+    auto* Store=G.Set(HasRoot->GetThenPin(),AttachParents,14,-11,Parents->FindPinChecked(TEXT("Parents"),EGPD_Output));
+    auto* Chain=G.Get(AttachParents,14,-12);
+    auto* HasParent=G.Branch(Store,G.Array(TEXT("Array_IsNotEmpty"),Chain,15,-12)->GetReturnValuePin(),16,-11);
+    auto VisitTree=[&](PPin Flow,PPin Scene,int Y){
+        auto* Children=G.Call(USceneComponent::StaticClass(),TEXT("GetChildrenComponents"),16,Y,Scene);
+        G.Default(Children,TEXT("bIncludeAllDescendants"),TEXT("true"));
+        auto* Stored=G.Set(Flow,AttachChildren,17,Y,Children->FindPinChecked(TEXT("Children"),EGPD_Output));
+        EachPeer(G,Stored,G.Get(AttachChildren,18,Y-1),TEXT("SPCompI"),19,Y,[&](PPin Step,PPin Item){
+            auto* As=G.AsMesh(Step,Item,23,Y);
+            Remember(G,As->GetValidCastPin(),As->GetCastResultPin(),24,Y);
+        });
+    };
+    VisitTree(HasParent->GetElsePin(),Root,-11);
+    auto* Count=G.Array(TEXT("Array_Length"),Chain,15,-16)->GetReturnValuePin();
+    auto* Last=G.At(Chain,G.Math(TEXT("Subtract_IntInt"),Count,16,-16,nullptr,TEXT("1")),17,-16);
+    auto* ParentValid=G.Branch(HasParent->GetThenPin(),G.Valid(Last,18,-16),19,-15);
+    auto* Tree=G.Sequence(ParentValid->GetThenPin(),20,-15);
+    auto* RootMesh=G.AsMesh(Tree->GetThenPinGivenIndex(0),Last,21,-18);
+    Remember(G,RootMesh->GetValidCastPin(),RootMesh->GetCastResultPin(),22,-18);
+    VisitTree(Tree->GetThenPinGivenIndex(1),Last,-15);
+}
+
 void DiscoverPeers(FPanelGraph& G,PPin In){
     In=G.Set(In,TEXT("SPPreferred"),0,0,nullptr,TEXT("-1"));
     auto* Reset=G.Run(In,G.Array(TEXT("Array_Clear"),G.Get(ListName,0,-1),1,0));
-    auto* Seq=G.Sequence(Reset,2,0);Seq->AddInputPin();Seq->AddInputPin();
-    G.Run(Seq->GetThenPinGivenIndex(3),G.Array(TEXT("Array_Clear"),G.Get(TEXT("SPComponents"),3,28),4,28));
+    auto* Seq=G.Sequence(Reset,2,0);Seq->AddInputPin();Seq->AddInputPin();Seq->AddInputPin();
+    auto* Done=Seq->GetThenPinGivenIndex(4);
+    for(auto Name:{FName(TEXT("SPComponents")),FName(TEXT("SPAttachments")),AttachParents,AttachChildren}){
+        Done=G.Run(Done,G.Array(TEXT("Array_Clear"),G.Get(Name,3,28),4,28));
+    }
     auto* Target=G.Get(TargetMesh,2,-3);
     auto* Has=G.Branch(Seq->GetThenPinGivenIndex(0),G.Valid(Target,3,-3),4,-3);
-    Remember(G,Has->GetThenPin(),Target,5,-4);
-    // Normal path stays scoped to pawn and skeletal actor classes.
+    RememberAnchor(G,Has->GetThenPin(),Target);
     int K=0;
     for(auto* Class:{APawn::StaticClass(),ASkeletalMeshActor::StaticClass()}){
         int Y=6+K*11;
@@ -124,45 +190,54 @@ void DiscoverPeers(FPanelGraph& G,PPin In){
         GetDefault<UEdGraphSchema_K2>()->TrySetDefaultObject(*Find->FindPinChecked(TEXT("ActorClass")),Class);
         auto* Begin=G.Run(Seq->GetThenPinGivenIndex(++K),Find);
         EachPeer(G,Begin,Find->FindPinChecked(TEXT("OutActors")),TEXT("SPActorI"),4,Y,[&](PPin Act,PPin Actor){
-            auto* Comps=G.Call(AActor::StaticClass(),TEXT("K2_GetComponentsByClass"),10,Y-1,Actor);
-            GetDefault<UEdGraphSchema_K2>()->TrySetDefaultObject(*Comps->FindPinChecked(TEXT("ComponentClass")),USkeletalMeshComponent::StaticClass());
-            auto* Stored=G.Set(Act,TEXT("SPComponents"),11,Y,Comps->GetReturnValuePin());
-            EachPeer(G,Stored,G.Get(TEXT("SPComponents"),11,Y-2),TEXT("SPCompI"),12,Y,[&](PPin Step,PPin Item){
-                auto* As=G.AsMesh(Step,Item,18,Y);Remember(G,As->GetValidCastPin(),As->GetCastResultPin(),19,Y);
+            auto* Both=G.Sequence(Act,10,Y);
+            RememberActorMeshes(G,Both->GetThenPinGivenIndex(0),Actor,11,Y);
+            // Some preview actors own the skeletal component on a nested actor.
+            // Evaluate the pure query once, with its own list and traversal index.
+            auto* Attached=G.Call(AActor::StaticClass(),TEXT("GetAttachedActors"),10,Y+3,Actor);
+            G.Default(Attached,TEXT("bRecursivelyIncludeAttachedActors"),TEXT("true"));
+            auto* Hosts=G.Set(Both->GetThenPinGivenIndex(1),TEXT("SPAttachments"),11,Y+5,Attached->FindPinChecked(TEXT("OutActors")));
+            EachPeer(G,Hosts,G.Get(TEXT("SPAttachments"),11,Y+4),TEXT("SPHostI"),12,Y+5,[&](PPin Go,PPin Host){
+                RememberActorMeshes(G,Go,Host,18,Y+5);
             });
         });
     }
+    {
+        // A standalone part can also have a second instance in a preview actor.
+        EachPeer(G,Seq->GetThenPinGivenIndex(3),G.Get(PartTargets,3,32),TEXT("SPActorI"),4,32,[&](PPin Step,PPin Mesh){
+            Remember(G,Step,Mesh,10,32);
+        });
+    }
 }
-// A new request or loss of the last live known peer can reach
-// this fallback. The actor snapshot is owned by the widget until completion or teardown.
-// Walk the most recently spawned actors first. Bound the K2 loop to 384 per tick.
-void SeekStage(FPanelGraph& G,PPin In){
-    auto* Actors=G.Get(TEXT("SPStageActors"),0,-1);
+
+// Keep the foreground search independent of the background component scan.
+// Only the foreground search stops when it finds a mesh that can open the UI.
+void SeekStage(FPanelGraph& G,PPin In,bool AdditionalParts){
+    const FName ActorsName=AdditionalParts?PartActors:FName(TEXT("SPStageActors"));
+    const FName Remaining=AdditionalParts?PartRemaining:FName(TEXT("SPRemaining"));
+    auto* Actors=G.Get(ActorsName,0,-1);
     auto* Work=G.Sequence(In,1,0);Work->AddInputPin();
     auto* Fresh=G.Branch(Work->GetThenPinGivenIndex(0),G.Array(TEXT("Array_IsNotEmpty"),Actors,1,2)->GetReturnValuePin(),2,0);
     auto* Find=G.Call(UGameplayStatics::StaticClass(),TEXT("GetAllActorsOfClass"),3,0);
     GetDefault<UEdGraphSchema_K2>()->TrySetDefaultObject(*Find->FindPinChecked(TEXT("ActorClass")),AActor::StaticClass());
-    auto* Stored=G.Set(G.Run(Fresh->GetElsePin(),Find),TEXT("SPStageActors"),4,0,Find->FindPinChecked(TEXT("OutActors")));
-    G.Set(Stored,TEXT("SPRemaining"),5,0,G.Array(TEXT("Array_Length"),Actors,4,1)->GetReturnValuePin());
+    auto* Stored=G.Set(G.Run(Fresh->GetElsePin(),Find),ActorsName,4,0,Find->FindPinChecked(TEXT("OutActors")));
+    G.Set(Stored,Remaining,5,0,G.Array(TEXT("Array_Length"),Actors,4,1)->GetReturnValuePin());
     auto* Start=G.Set(Work->GetThenPinGivenIndex(1),TEXT("SPBatch"),2,5,nullptr,TEXT("0"));
-    auto* Id=G.Get(TEXT("SPRemaining"),3,6);
+    auto* Id=G.Get(Remaining,3,6);
     auto* More=G.Math(TEXT("Greater_IntInt"),Id,4,6,nullptr,TEXT("0"));
-    auto* Waiting=G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPPreferred"),3,7),4,7,nullptr,TEXT("0"));
-    auto* Pending=G.Math(TEXT("BooleanAND"),More,5,6,Waiting);
+    auto* Pending=More;
+    if(!AdditionalParts){
+        auto* Waiting=G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPPreferred"),3,7),4,7,nullptr,TEXT("0"));
+        Pending=G.Math(TEXT("BooleanAND"),More,5,6,Waiting);
+    }
     auto* Budget=G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPBatch"),4,8),5,8,nullptr,TEXT("384"));
     auto* Test=G.Branch(Start,G.Math(TEXT("BooleanAND"),Pending,6,6,Budget),7,5);
-    auto* Prev=G.Set(Test->GetThenPin(),TEXT("SPRemaining"),8,5,G.Math(TEXT("Subtract_IntInt"),Id,7,7,nullptr,TEXT("1")));
+    auto* Prev=G.Set(Test->GetThenPin(),Remaining,8,5,G.Math(TEXT("Subtract_IntInt"),Id,7,7,nullptr,TEXT("1")));
     auto* Step=G.Sequence(Prev,9,5);
     G.Link(Inc(G,Step->GetThenPinGivenIndex(1),TEXT("SPBatch"),10,9),Test->GetExecPin());
     auto* Actor=G.At(Actors,Id,9,6);
     auto* Valid=G.Branch(Step->GetThenPinGivenIndex(0),G.Valid(Actor,10,6),11,5);
-    // Actor render time can be stale for scene captures. Gate on the matched component.
-    auto* Comps=G.Call(AActor::StaticClass(),TEXT("K2_GetComponentsByClass"),14,6,Actor);
-    GetDefault<UEdGraphSchema_K2>()->TrySetDefaultObject(*Comps->FindPinChecked(TEXT("ComponentClass")),USkeletalMeshComponent::StaticClass());
-    auto* Parts=G.Set(Valid->GetThenPin(),TEXT("SPComponents"),15,5,Comps->GetReturnValuePin());
-    EachPeer(G,Parts,G.Get(TEXT("SPComponents"),15,7),TEXT("SPCompI"),16,5,[&](PPin Exec,PPin Item){
-        auto* As=G.AsMesh(Exec,Item,22,5);Remember(G,As->GetValidCastPin(),As->GetCastResultPin(),23,5);
-    });
+    RememberActorMeshes(G,Valid->GetThenPin(),Actor,14,5,AdditionalParts);
     auto* End=G.Run(Work->GetThenPinGivenIndex(2),G.Array(TEXT("Array_Clear"),G.Get(TEXT("SPComponents"),2,12),3,11));
     auto* Finished=G.Branch(End,Pending,5,11);
     G.Run(Finished->GetElsePin(),G.Array(TEXT("Array_Clear"),Actors,6,12));
@@ -171,6 +246,7 @@ void ApplyPeers(FPanelGraph& G,PPin In){
     int X=1;for(auto Key:{BodyCount,AltCount,ShownCount,ChangedCount,CopyCount})In=G.Set(In,Key,X++,0,nullptr,TEXT("0"));
     In=G.Set(In,TEXT("SPLevels"),5,-1,nullptr,TEXT(""));
     auto* All=G.Sequence(In,6,0);
+    auto* ShowStats=G.Call(UWidget::StaticClass(),TEXT("IsVisible"),7,-14,G.Get(Panel,6,-14))->GetReturnValuePin();
     EachPeer(G,All->GetThenPinGivenIndex(0),G.Get(ListName,6,-1),TEXT("SPPeerI"),7,0,[&](PPin InPeer,PPin Mesh){
         auto* Dispatch=G.Sequence(InPeer,12,0);int RI=0;
         for(const auto& R:SPSettings().Routes){
@@ -178,7 +254,9 @@ void ApplyPeers(FPanelGraph& G,PPin In){
         auto* Ok=G.Branch(Dispatch->GetThenPinGivenIndex(J),MatchesRoute(G,Mesh,R,13,-6),18,0);
         auto* Apply=G.Sequence(Ok->GetThenPin(),19,0);int Index=0;
         auto Next=[&](){if(Index>=2)Apply->AddInputPin();return Apply->GetThenPinGivenIndex(Index++);};
-        auto* Base=G.Branch(Next(),SameAsset(G,AssetPath(G,Mesh,20,-4),R.Peers[0],22,-4),23,-4);
+        auto* Stats=G.Branch(Next(),ShowStats,19,-10);
+        auto* Counters=G.Sequence(Stats->GetThenPin(),19,-9);
+        auto* Base=G.Branch(Counters->GetThenPinGivenIndex(0),SameAsset(G,AssetPath(G,Mesh,20,-4),R.Peers[0],22,-4),23,-4);
         Inc(G,Base->GetThenPin(),BodyCount,25,-5);
         PPin Alt=nullptr;
         for(int I=1;I<R.Peers.Num();++I){
@@ -188,7 +266,7 @@ void ApplyPeers(FPanelGraph& G,PPin In){
         if(Alt){auto* Kind=G.Branch(Base->GetElsePin(),Alt,24,-3);Inc(G,Kind->GetThenPin(),AltCount,25,-3);Inc(G,Kind->GetElsePin(),CopyCount,25,-2);}
         else Inc(G,Base->GetElsePin(),CopyCount,25,-3);
         // One short entry per matched component. Predicted LOD can differ from a view's actual draw.
-        auto* Limit=G.Branch(Next(),G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPPeerI"),20,-10),21,-10,nullptr,TEXT("8")),22,-9);
+        auto* Limit=G.Branch(Counters->GetThenPinGivenIndex(1),G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPPeerI"),20,-10),21,-10,nullptr,TEXT("8")),22,-9);
         auto* Tag=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),22,-8);
         G.Default(Tag,TEXT("A"),TEXT("   B"));
         if(Alt){auto* S=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),21,-7);
@@ -210,7 +288,7 @@ void ApplyPeers(FPanelGraph& G,PPin In){
         G.Set(Limit->GetThenPin(),TEXT("SPLevels"),27,-9,Tags);
         // Apply color to the original slots first. Extra parts inherit their
         // own component's material via the established mirror logic below.
-        for(const auto& C:SPSettings().Controls)if(C.Route==J && C.Palette())for(int Slot:C.Slots){
+        for(const auto& C:SPSettings().Bindings)if(C.Route==J && C.Palette())for(int Slot:C.Slots){
             const int Y=Index*6;Palette::Apply(G,Next(),Mesh,C,Slot,Y);
         }
         for(auto Pair:R.Mirrors){
@@ -223,19 +301,56 @@ void ApplyPeers(FPanelGraph& G,PPin In){
             auto* Set=G.Call(UPrimitiveComponent::StaticClass(),TEXT("SetMaterial"),25,Y,Mesh);
             G.Default(Set,TEXT("ElementIndex"),*FString::FromInt(Pair.Key));G.Link(Local,Set->FindPinChecked(TEXT("Material")));G.Run(Needs->GetThenPin(),Set);
         }
-        for(const auto& C:SPSettings().Controls)if(C.Route==J && !C.Palette())for(int Slot:C.Slots)for(int L=0;L<R.LODs;++L){
+        // Only the generated post-process instance for this exact route may
+        // receive cached state. Preview components without one still work.
+        {
+            auto* Host=G.Call(USkeletalMeshComponent::StaticClass(),TEXT("GetPostProcessInstance"),20,-20,Mesh);
+            auto* Anim=Host->GetReturnValuePin();
+            auto* Begin=Next(); if(Host->GetExecPin())Begin=G.Run(Begin,Host);
+            auto* Valid=G.Branch(Begin,G.Valid(Anim,21,-21),22,-20);
+            auto* Class=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),22,-22);
+            G.Link(Anim,Class->FindPinChecked(TEXT("Object")));
+            auto* Path=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftClassPath"),21,-24);
+            G.Default(Path,TEXT("PathString"),*R.HostClass);
+            auto* Soft=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassPathToSoftClassRef"),22,-24);
+            G.Link(Path->GetReturnValuePin(),Soft->FindPinChecked(TEXT("SoftClassPath")));
+            auto* Resolve=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToClass"),23,-24);
+            G.Link(Soft->GetReturnValuePin(),Resolve->FindPinChecked(TEXT("SoftClass")));
+            auto* Equal=G.Call(UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_ClassClass"),24,-22);
+            G.Link(Class->GetReturnValuePin(),Equal->FindPinChecked(TEXT("A")));
+            G.Link(Resolve->GetReturnValuePin(),Equal->FindPinChecked(TEXT("B")));
+            auto* Flow=G.Branch(Valid->GetThenPin(),Equal->GetReturnValuePin(),25,-20)->GetThenPin();
+            int PushX=26;
+            for(const auto& Rule:R.Visibility){
+                auto* Push=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetBoolPropertyByName"),PushX,-20);
+                G.Link(Anim,Push->FindPinChecked(TEXT("Object")));
+                G.Default(Push,TEXT("PropertyName"),*SPMask(Rule.Key).ToString());
+                G.Link(HiddenBy(G,Rule.Value,PushX,-19),Push->FindPinChecked(TEXT("Value")));
+                Flow=G.Run(Flow,Push);PushX+=2;
+            }
+            auto* Acknowledge=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetBoolPropertyByName"),PushX,-20);
+            G.Link(Anim,Acknowledge->FindPinChecked(TEXT("Object")));
+            G.Default(Acknowledge,TEXT("PropertyName"),TEXT("bSPPeerAccepted"));
+            G.Default(Acknowledge,TEXT("Value"),TEXT("true"));
+            G.Run(Flow,Acknowledge);
+        }
+        for(const auto& Rule:R.Visibility){
+            int Slot=Rule.Key;
+            auto* Hidden=HiddenBy(G,Rule.Value,20,Index*4+1);
+            for(int L=0;L<R.LODs;++L){
             int Y=Index*4;
             auto* Read=G.Call(USkinnedMeshComponent::StaticClass(),TEXT("IsMaterialSectionShown"),20,Y,Mesh);
             G.Default(Read,TEXT("MaterialID"),*FString::FromInt(Slot));G.Default(Read,TEXT("LODIndex"),*FString::FromInt(L));
-            auto* Hidden=G.Get(C.Hidden,21,Y+1);
             auto* Needs=G.Branch(G.Run(Next(),Read),G.Math(TEXT("EqualEqual_BoolBool"),Read->GetReturnValuePin(),22,Y+1,Hidden),23,Y);
             auto* Write=G.Call(USkinnedMeshComponent::StaticClass(),TEXT("ShowMaterialSection"),25,Y,Mesh);
             for(auto Name:{TEXT("MaterialID"),TEXT("SectionIndex")})G.Default(Write,Name,*FString::FromInt(Slot));
             G.Default(Write,TEXT("LODIndex"),*FString::FromInt(L));G.Link(G.Math(TEXT("Not_PreBool"),Hidden,24,Y+1),Write->FindPinChecked(TEXT("bShow")));
             auto* Done=G.Run(Needs->GetThenPin(),Write);Inc(G,Done,ChangedCount,27,Y);
         }
-        int Y=Index*4;auto* Read=ReadCloakVisibility(SPSettings().Controls[R.First],G,Mesh,20,Y);
-        auto* Shown=G.Branch(G.Run(Next(),Read),Read->GetReturnValuePin(),22,Y);Inc(G,Shown->GetThenPin(),ShownCount,24,Y);
+        }
+        int Y=Index*4;auto* Read=ReadCloakVisibility(SPSettings().FirstBinding(R),G,Mesh,20,Y);
+        auto* CountShown=G.Branch(Next(),ShowStats,19,Y);
+        auto* Shown=G.Branch(G.Run(CountShown->GetThenPin(),Read),Read->GetReturnValuePin(),22,Y);Inc(G,Shown->GetThenPin(),ShownCount,24,Y);
         }
     });
     // Report component counts and the first control's actual LOD0 state, not a promise about screen pixels.
@@ -265,7 +380,8 @@ void ApplyPeers(FPanelGraph& G,PPin In){
     Line=Footer->GetReturnValuePin();Col+=2;
     auto* Different=G.Call(UKismetStringLibrary::StaticClass(),TEXT("NotEqual_StrStr"),Col,-10);
     G.Link(Line,Different->FindPinChecked(TEXT("A")));G.Link(G.Get(TEXT("SPLine"),Col,-9),Different->FindPinChecked(TEXT("B")));
-    auto* Either=G.Branch(All->GetThenPinGivenIndex(1),Different->GetReturnValuePin(),Col+1,-10);
+    auto* Report=G.Branch(All->GetThenPinGivenIndex(1),ShowStats,7,-11);
+    auto* Either=G.Branch(Report->GetThenPin(),Different->GetReturnValuePin(),Col+1,-10);
     auto* Cache=G.Set(Either->GetThenPin(),TEXT("SPLine"),Col+2,-10,Line);
     auto* Convert=G.Call(UKismetTextLibrary::StaticClass(),TEXT("Conv_StringToText"),Col+3,-9);
     G.Link(G.Get(TEXT("SPLine"),Col+2,-9),Convert->FindPinChecked(TEXT("InString")));
@@ -273,42 +389,75 @@ void ApplyPeers(FPanelGraph& G,PPin In){
     G.Link(Convert->GetReturnValuePin(),Print->FindPinChecked(TEXT("InText")));G.Run(Cache,Print);
 }
 
+PPin ClearPartSearch(FPanelGraph& G,PPin In,int X,int Y){
+    for(auto Name:{PartActors,PartTargets}){
+        In=G.Run(In,G.Array(TEXT("Array_Clear"),G.Get(Name,X,Y+1),X+1,Y));++X;
+    }
+    return G.Set(In,NextPartScan,X+1,Y,nullptr,TEXT("0"));
+}
+
+PPin UpdatePartSearch(FPanelGraph& G,PPin In){
+    auto* Work=G.Sequence(In,7,66);
+    auto* Pending=G.Array(TEXT("Array_IsNotEmpty"),G.Get(PartActors,7,67),8,67);
+    auto* Continue=G.Branch(Work->GetThenPinGivenIndex(0),Pending->GetReturnValuePin(),9,66);
+    auto* Now=G.Call(UGameplayStatics::StaticClass(),TEXT("GetRealTimeSeconds"),9,69)->GetReturnValuePin();
+    auto* Due=G.Branch(Continue->GetElsePin(),G.Math(TEXT("GreaterEqual_DoubleDouble"),Now,10,68,G.Get(NextPartScan,9,70)),11,68);
+    auto* Delay=G.Set(Due->GetThenPin(),NextPartScan,12,68,G.Math(TEXT("Add_DoubleDouble"),Now,11,69,nullptr,TEXT("2.0")));
+    auto* Reset=G.Run(Delay,G.Array(TEXT("Array_Clear"),G.Get(PartTargets,12,69),13,68));
+    Reset=G.Set(Reset,DirtyName,14,68,nullptr,TEXT("true"));
+    auto* Find=G.Invoke(Continue->GetThenPin(),TEXT("SPFindParts"),15,66);
+    G.Link(Reset,Find->GetOwningNode()->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+    return Work->GetThenPinGivenIndex(1);
+}
+
 void UpdatePeers(FPanelGraph& G,PPin In,PPin Border){
+    In=UpdatePartSearch(G,In);
+    // Reused animation hosts report their component without taking ownership.
+    // Consume the transient fields after resetting any expired search results.
+    for(int J=0;J<SPSettings().Routes.Num();++J){
+        auto* Drain=G.Sequence(In,5+J,76);
+        auto* Value=G.Get(SPPeer(J),5+J,79);
+        auto* Has=G.Branch(Drain->GetThenPinGivenIndex(0),G.Valid(Value,5+J,80),6+J,78);
+        auto* Done=G.Invoke(Has->GetThenPin(),TEXT("SPReportPeer"),7+J,78);
+        G.Link(Value,Done->GetOwningNode()->FindPinChecked(TEXT("Peer")));
+        auto* Released=G.Set(Done,SPPeer(J),8+J,78);
+        G.Link(Has->GetElsePin(),Released->GetOwningNode()->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+        In=Drain->GetThenPinGivenIndex(1);
+    }
     auto* Open=G.Call(UWidget::StaticClass(),TEXT("IsVisible"),12,55,Border)->GetReturnValuePin();
     auto* Refresh=G.Get(DirtyName,12,56);
-    auto* Wanted=G.Math(TEXT("BooleanOR"),Open,13,55,Refresh);
-    if(SPSettings().HasColors()){
-        // Check late previews periodically while a color override is active.
-        PPin Color=nullptr;
-        for(const auto& C:SPSettings().Controls)if(C.Palette()){
-            auto* Used=G.Math(TEXT("Greater_IntInt"),G.Get(C.Hidden,8,60),9,60,nullptr,TEXT("0"));
-            Color=Color?G.Math(TEXT("BooleanOR"),Color,10,61,Used):Used;
-        }
-        auto* Seq=G.Sequence(In,9,58);
-        auto* Wait=G.Branch(Seq->GetThenPinGivenIndex(0),G.Math(TEXT("BooleanAND"),Color,10,58,G.Math(TEXT("Not_PreBool"),Wanted,9,59)),11,58);
-        Inc(G,Wait->GetThenPin(),DelayName,12,58);
-        auto* DueNow=G.Math(TEXT("GreaterEqual_IntInt"),G.Get(DelayName,11,59),12,59,nullptr,TEXT("45"));
-        Wanted=G.Math(TEXT("BooleanOR"),Wanted,14,59,G.Math(TEXT("BooleanAND"),Color,13,59,DueNow));
-        In=Seq->GetThenPinGivenIndex(1);
+    // Re-apply to known components when the game resets a section. Discovery
+    // (pawns and their attachments) is separately throttled, never per frame.
+    PPin Override=nullptr;int Row=60;
+    // Even the first outfit hides the sections of all other choices.
+    if(!SPSettings().HasOutfits())for(const auto& C:SPSettings().Controls){
+        PPin Used=G.Get(C.Hidden,8,Row);
+        if(C.Palette())Used=G.Math(TEXT("Greater_IntInt"),Used,9,Row,nullptr,TEXT("0"));
+        Override=Override?G.Math(TEXT("BooleanOR"),Override,10,Row,Used):Used;++Row;
     }
-    auto* Active=G.Branch(In,Wanted,14,54);
-    auto* Work=G.Sequence(Active->GetThenPin(),15,54);Work->AddInputPin();
-    auto* Due=G.Math(TEXT("GreaterEqual_IntInt"),G.Get(DelayName,15,55),16,55,nullptr,TEXT("45"));
-    auto* Scan=G.Branch(Work->GetThenPinGivenIndex(0),G.Math(TEXT("BooleanOR"),Refresh,17,55,Due),18,54);
+    auto* Due=G.Math(TEXT("GreaterEqual_IntInt"),G.Get(DelayName,15,55),16,55,nullptr,TEXT("11"));
+    auto* Run=G.Sequence(In,14,54);Run->AddInputPin();
+    auto* Scan=G.Branch(Run->GetThenPinGivenIndex(0),G.Math(TEXT("BooleanOR"),Refresh,17,55,Due),18,54);
     auto* Found=G.Invoke(Scan->GetThenPin(),ScanName,19,53);
-    G.Set(Found,DelayName,20,53,nullptr,TEXT("0"));Inc(G,Scan->GetElsePin(),DelayName,20,55);
-    auto* Done=G.Invoke(Work->GetThenPinGivenIndex(1),ApplyName,18,58);
-    G.Set(Done,DirtyName,19,58,nullptr,TEXT("false"));
-    auto* Release=G.Branch(Work->GetThenPinGivenIndex(2),Open,20,59);
+    auto* Stored=G.Set(Found,PartTargets,20,53,G.Get(ListName,19,52));
+    G.Set(Stored,DelayName,21,53,nullptr,TEXT("0"));
+    auto* Skip=Inc(G,Scan->GetElsePin(),DelayName,20,55);
+    // In a closed controller SPTargets is scratch only. The part cache is
+    // also discarded on timeout, anchor loss, rebind and widget teardown.
+    auto* Copy=Override?G.Branch(Skip,G.Math(TEXT("BooleanOR"),Open,21,56,Override),22,55)->GetThenPin():Skip;
+    G.Set(Copy,ListName,23,55,G.Get(PartTargets,22,56));
     auto* Targets=G.Get(ListName,20,61);
-    auto* Drop=G.Branch(Active->GetElsePin(),G.Array(TEXT("Array_IsNotEmpty"),Targets,17,61)->GetReturnValuePin(),18,60);
-    auto* Clear=G.Array(TEXT("Array_Clear"),Targets,21,60);
-    G.Run(Drop->GetThenPin(),Clear);G.Link(Release->GetElsePin(),Clear->GetExecPin());
+    auto* Has=G.Branch(Run->GetThenPinGivenIndex(1),G.Array(TEXT("Array_IsNotEmpty"),Targets,17,61)->GetReturnValuePin(),18,60);
+    auto* Done=G.Invoke(Has->GetThenPin(),ApplyName,18,58);
+    G.Set(Done,DirtyName,19,58,nullptr,TEXT("false"));
+    auto* Release=G.Branch(Run->GetThenPinGivenIndex(2),Open,20,59);
+    G.Run(Release->GetElsePin(),G.Array(TEXT("Array_Clear"),Targets,21,60));
 }
 void InstallPeers(UWidgetBlueprint* BP){
+    for(int J=0;J<SPSettings().Routes.Num();++J)AddVariable(BP,SPPeer(J),USkeletalMeshComponent::StaticClass());
     AddVariable(BP,DirtyName);AddVariable(BP,TEXT("bSPPendingOpen"));
     FEdGraphPinType Type;Type.PinCategory=UEdGraphSchema_K2::PC_Int;
-    for(FName Name:TArray<FName>{DelayName,BodyCount,AltCount,CopyCount,ShownCount,ChangedCount,TEXT("SPPreferred"),TEXT("SPRemaining"),TEXT("SPBatch"),TEXT("SPActorI"),TEXT("SPCompI"),TEXT("SPPeerI")})
+    for(FName Name:TArray<FName>{DelayName,BodyCount,AltCount,CopyCount,ShownCount,ChangedCount,TEXT("SPPreferred"),TEXT("SPRemaining"),TEXT("SPBatch"),TEXT("SPActorI"),TEXT("SPHostI"),TEXT("SPIdle"),TEXT("SPMisses"),TEXT("SPCompI"),TEXT("SPPeerI")})
         FBlueprintEditorUtils::AddMemberVariable(BP,Name,Type);
     Type.PinCategory=UEdGraphSchema_K2::PC_String;FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPLine"),Type);
     FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPLevels"),Type);
@@ -316,12 +465,36 @@ void InstallPeers(UWidgetBlueprint* BP){
     Type.PinSubCategoryObject=UActorComponent::StaticClass();FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPComponents"),Type);
     Type.PinSubCategoryObject=USkeletalMeshComponent::StaticClass();FBlueprintEditorUtils::AddMemberVariable(BP,ListName,Type);
     Type.PinSubCategoryObject=AActor::StaticClass();FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPStageActors"),Type);
+    auto AddTemporary=[&](FName Name){
+        FBlueprintEditorUtils::AddMemberVariable(BP,Name,Type);
+        BP->NewVariables[FBlueprintEditorUtils::FindNewVariableIndex(BP,Name)].PropertyFlags|=CPF_Transient;
+    };
+    AddTemporary(TEXT("SPAttachments"));
+    Type.PinSubCategoryObject=USceneComponent::StaticClass();
+    for(auto Name:{AttachParents,AttachChildren})AddTemporary(Name);
+    {
+        Type.PinSubCategoryObject=AActor::StaticClass();AddTemporary(PartActors);
+        Type.PinSubCategoryObject=USkeletalMeshComponent::StaticClass();AddTemporary(PartTargets);
+        Type=FEdGraphPinType();Type.PinCategory=UEdGraphSchema_K2::PC_Real;Type.PinSubCategory=UEdGraphSchema_K2::PC_Double;
+        AddTemporary(NextPartScan);
+        Type=FEdGraphPinType();Type.PinCategory=UEdGraphSchema_K2::PC_Int;
+        AddTemporary(PartRemaining);
+    }
     for(auto Fn:{ScanName,ApplyName,FName(TEXT("SPSeek"))}){
-        auto* Graph=FBlueprintEditorUtils::CreateNewGraph(BP,Fn,UEdGraph::StaticClass(),UEdGraphSchema_K2::StaticClass());
-        FBlueprintEditorUtils::AddFunctionGraph(BP,Graph,true,static_cast<UFunction*>(nullptr));
-        TArray<UK2Node_FunctionEntry*> Entries;Graph->GetNodesOfClass(Entries);check(Entries.Num()==1);
-        FPanelGraph G(Graph);auto* Start=Entries[0]->FindPinChecked(UEdGraphSchema_K2::PN_Then);
-        if(Fn==ScanName)DiscoverPeers(G,Start);else if(Fn==ApplyName)ApplyPeers(G,Start);else SeekStage(G,Start);
+        auto* Entry=SPFunction(BP,Fn);
+        FPanelGraph G(Entry->GetGraph());auto* Start=Entry->FindPinChecked(UEdGraphSchema_K2::PN_Then);
+        if(Fn==ScanName)DiscoverPeers(G,Start);else if(Fn==ApplyName)ApplyPeers(G,Start);else SeekStage(G,Start,false);
+    }
+    {
+        auto* Scan=SPFunction(BP,TEXT("SPFindParts"));
+        FPanelGraph Lookup(Scan->GetGraph());
+        SeekStage(Lookup,Scan->FindPinChecked(UEdGraphSchema_K2::PN_Then),true);
+        auto* Report=SPFunction(BP,TEXT("SPReportPeer"));
+        FEdGraphPinType PeerType;PeerType.PinCategory=UEdGraphSchema_K2::PC_Object;PeerType.PinSubCategoryObject=USkeletalMeshComponent::StaticClass();
+        auto* Peer=Report->CreateUserDefinedPin(TEXT("Peer"),PeerType,EGPD_Output);
+        FPanelGraph Accept(Report->GetGraph());
+        auto* Valid=Accept.Branch(Report->FindPinChecked(UEdGraphSchema_K2::PN_Then),Accept.Valid(Peer,0,1),1,0);
+        Remember(Accept,Valid->GetThenPin(),Peer,2,0,true);
     }
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 }

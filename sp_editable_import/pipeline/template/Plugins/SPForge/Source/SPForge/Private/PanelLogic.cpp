@@ -372,7 +372,7 @@ UK2Node_CallFunction* ReadCloakVisibility(const FSPControl& C, FPanelGraph& G, U
 
 UEdGraphPin* RefreshStatus(const FSPControl& C,FPanelGraph& G, UEdGraphPin* Start, UEdGraphPin* Mesh, UEdGraphPin* Text, int32 Col, int32 Row)
 {
-    if(SPSettings().Routes.Num()>1){
+    if(SPSettings().Routes.Num()>1 || !C.Parents.IsEmpty()){
         // A different mesh may be the current panel owner. Show the saved intent
         // for every part and leave all mesh writes to the matching route.
         auto* S=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectText"),Col+1,Row+1);
@@ -393,6 +393,46 @@ UEdGraphPin* RefreshStatus(const FSPControl& C,FPanelGraph& G, UEdGraphPin* Star
 
 #include "PanelBounds.inl"
 #include "PanelPalette.inl"
+// Both the panel input gate and the per-slot visibility graph are generated
+// from the same parent selections. A disabled outfit never changes child state.
+UEdGraphPin* HiddenBy(FPanelGraph& G,const TArray<TPair<FName,int32>>& Rules,int X,int Y){
+    UEdGraphPin* Hidden=nullptr;
+    for(const auto& Test:Rules){
+        auto* Block=G.Get(Test.Key,X,Y);
+        if(Test.Value!=INDEX_NONE)Block=G.Math(TEXT("NotEqual_IntInt"),Block,X+1,Y,nullptr,*FString::FromInt(Test.Value));
+        Hidden=Hidden?G.Math(TEXT("BooleanOR"),Hidden,X+2,Y,Block):Block;
+        --Y;
+    }
+    return Hidden;
+}
+void RefreshOutfits(FPanelGraph& G,UEdGraphPin* In){
+    auto* Flow=G.Branch(In,G.Get(TEXT("SPRefresh"),9,70),10,70)->GetThenPin();
+    int Y=70;
+    for(const auto& C:SPSettings().Controls){
+        if(!C.Parents.IsEmpty()){
+            auto* Enabled=G.Call(UWidget::StaticClass(),TEXT("SetIsEnabled"),14,Y,G.Get(C.Button,13,Y+1));
+            auto* Locked=HiddenBy(G,C.Parents,10,Y-1);
+            G.Link(G.Math(TEXT("Not_PreBool"),Locked,13,Y-1),Enabled->FindPinChecked(TEXT("bInIsEnabled")));
+            Flow=G.Run(Flow,Enabled);Y+=3;
+        }
+        if(!C.Outfit())continue;
+        auto* Choice=G.Get(C.Hidden,14,Y+1);
+        for(bool Title:{false,true}){
+            UEdGraphPin* Value=nullptr;
+            auto Label=[&](int I){return Title?C.Title+TEXT(" · ")+C.ChoiceNames[I]:C.Badge(I);};
+            for(int I=1;I<C.Count();++I){
+                auto* Is=G.Math(TEXT("EqualEqual_IntInt"),Choice,15,Y+I,nullptr,*FString::FromInt(I));
+                auto* Select=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectText"),16,Y+I);
+                G.Link(Is,Select->FindPinChecked(TEXT("bPickA")));
+                G.DefaultText(Select,TEXT("A"),*Label(I));
+                if(Value)G.Link(Value,Select->FindPinChecked(TEXT("B")));else G.DefaultText(Select,TEXT("B"),*Label(0));
+                Value=Select->GetReturnValuePin();
+            }
+            auto* Set=G.Call(UTextBlock::StaticClass(),TEXT("SetText"),18,Y,G.Get(Title?C.Caption:C.Status,17,Y+1));
+            G.Link(Value,Set->FindPinChecked(TEXT("InText")));Flow=G.Run(Flow,Set);Y+=C.Count()+2;
+        }
+    }
+}
 #include "PreviewSync.inl"
 #include "PanelDisk.inl"
 
@@ -402,6 +442,22 @@ void AddTick(FPanelGraph& G)
     auto* Geometry=G.Call(USlateBlueprintLibrary::StaticClass(),TEXT("GetLocalSize"),-21,2);
     G.Link(Tick->GetOwningNode()->FindPinChecked(TEXT("MyGeometry")),Geometry->FindPinChecked(TEXT("Geometry")));
     Tick=G.Set(Tick,TEXT("SPLocalSize"),-20,0,Geometry->GetReturnValuePin());
+    // Give a team rebuild a short, bounded gap with no input owner. Do not
+    // run a full world search every tick while no recently rendered peer exists.
+    auto* Player=G.Call(UWidget::StaticClass(),TEXT("GetOwningPlayer"),-24,6)->GetReturnValuePin();
+    auto* Delay=G.Get(TEXT("SPIdle"),-23,6);
+    auto* Delayed=G.Branch(Tick,G.Math(TEXT("Greater_IntInt"),Delay,-22,6,nullptr,TEXT("0")),-21,6);
+    auto* Local=G.Branch(Delayed->GetThenPin(),G.Valid(Player,-21,9),-20,8);
+    auto* Input=Chord(G,Player,SPSettings().PanelKey,-21,12);
+    int32 WakeY=15;
+    for(const auto& C:SPSettings().Controls){
+        Input=G.Math(TEXT("BooleanOR"),Input,-19,WakeY,Chord(G,Player,C.Key,-21,WakeY));WakeY+=3;
+    }
+    auto* Wake=G.Branch(Local->GetThenPin(),Input,-19,9);
+    G.Set(Wake->GetElsePin(),TEXT("SPIdle"),-18,10,G.Math(TEXT("Subtract_IntInt"),Delay,-19,11,nullptr,TEXT("1")));
+    auto* Go=G.Set(Delayed->GetElsePin(),TEXT("SPIdle"),-18,6,nullptr,TEXT("0"));
+    G.Link(Wake->GetThenPin(),Go->GetOwningNode()->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+    Tick=Go;
     // An invalid/hidden initiating component may have been replaced by a menu preview.
     auto* Early=G.Sequence(Tick,-17,0);
     auto* Old=G.Get(TargetMesh,-17,-2);
@@ -421,8 +477,9 @@ void AddTick(FPanelGraph& G)
     auto* Hits=G.Get(TEXT("SPTargets"),-8,-3);
     auto* Rebind=G.Branch(Recover->GetThenPinGivenIndex(2),Any,-6,-2);
     auto* Bound=G.Set(Rebind->GetThenPin(),TargetMesh,-4,-2,G.At(Hits,Preferred,-5,-3));
-    G.Set(Bound,DirtyName,-3,-2,nullptr,TEXT("true"));
-    G.Set(Rebind->GetElsePin(),TargetMesh,-4,-1);
+    G.Set(ClearPartSearch(G,Bound,-3,-4),DirtyName,2,-2,nullptr,TEXT("true"));
+    auto* Cleared=G.Set(Rebind->GetElsePin(),TargetMesh,-4,-1);
+    ClearPartSearch(G,Cleared,-3,-1);
     auto* Waiting=G.Branch(Early->GetThenPinGivenIndex(1),G.Array(TEXT("Array_IsNotEmpty"),Pending,-3,6)->GetReturnValuePin(),-2,6);
     // Keep the original key press through a deferred scan, without showing UI or grabbing the cursor.
     auto* PC=G.Call(UWidget::StaticClass(),TEXT("GetOwningPlayer"),-3,8)->GetReturnValuePin();
@@ -455,7 +512,27 @@ void AddTick(FPanelGraph& G)
     UEdGraphPin* Ready = G.Math(TEXT("BooleanAND"), G.Valid(Controller, 6, 2), 8, 2, HasWidgets);
     UK2Node_IfThenElse* HasOwnerAndWidgets = G.Branch(HasCloak->GetThenPin(), Ready, 9, 0);
 
-    UK2Node_ExecutionSequence* Detach = G.Sequence(HasMesh->GetElsePin(), 10, -4);
+    // A completed foreground search can find matching meshes but no input
+    // owner. Restore and apply without opening, committing or latching any key.
+    // Never mutate the search arrays while SPSeek is still consuming them.
+    auto* CanSync=G.Branch(HasMesh->GetElsePin(),Ready,-3,22);
+    auto* Stop=G.Sequence(CanSync->GetThenPin(),-2,22);
+    auto* Silent=ClearRequests(G,ClosePanel(G,Stop,0,22),7,22);
+    Silent=G.Set(Silent,TEXT("bSPPendingOpen"),8,22,nullptr,TEXT("false"));
+    for(int J=0;J<SPSettings().Routes.Num();++J)Silent=G.Set(Silent,SPPeer(J),9+J,22);
+    auto* Matches=G.Branch(Silent,G.Array(TEXT("Array_IsNotEmpty"),Hits,10,23)->GetReturnValuePin(),11,22);
+    auto* Visual=G.Invoke(Matches->GetThenPin(),TEXT("SPRestore"),12,22);
+    for(const auto& C:SPSettings().Controls)if(C.Palette())Visual=G.Invoke(Visual,C.Pick,13,22);
+    Visual=G.Invoke(Visual,ApplyName,14,22);
+    Visual=G.Run(Visual,G.Array(TEXT("Array_Clear"),Hits,15,22));
+    Visual=G.Set(Visual,TEXT("SPMisses"),16,22,nullptr,TEXT("0"));
+    auto* Retry=G.Branch(Inc(G,Matches->GetElsePin(),TEXT("SPMisses"),12,26),
+        G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPMisses"),12,27),13,27,nullptr,TEXT("7")),14,26);
+    auto* Pause=G.Set(Visual,TEXT("SPIdle"),17,22,nullptr,TEXT("24"));
+    G.Link(Retry->GetThenPin(),Pause->GetOwningNode()->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+    UK2Node_ExecutionSequence* Detach = G.Sequence(CanSync->GetElsePin(), 10, -4);
+    G.Link(Local->GetElsePin(),Detach->GetExecPin());
+    G.Link(Retry->GetElsePin(),Detach->GetExecPin());
     G.Link(HasVisibleMesh->GetElsePin(), Detach->GetExecPin());
     G.Link(HasCloak->GetElsePin(), Detach->GetExecPin());
     G.Link(HasOwnerAndWidgets->GetElsePin(), Detach->GetExecPin());
@@ -464,7 +541,8 @@ void AddTick(FPanelGraph& G)
     Detached = G.Set(Detached, TargetMesh, 18, -2);
     G.Run(Detached, G.Call(UWidget::StaticClass(), TEXT("RemoveFromParent"), 19, -2));
 
-    UK2Node_ExecutionSequence* HandleInput = G.Sequence(G.Invoke(HasOwnerAndWidgets->GetThenPin(),TEXT("SPRestore"),9,1), 10, 0);
+    auto* ResetMisses=G.Set(HasOwnerAndWidgets->GetThenPin(),TEXT("SPMisses"),9,2,nullptr,TEXT("0"));
+    UK2Node_ExecutionSequence* HandleInput = G.Sequence(G.Invoke(ResetMisses,TEXT("SPRestore"),9,1), 10, 0);
     HandleInput->AddInputPin();HandleInput->AddInputPin();
     const auto& Settings=SPSettings();
     UEdGraphPin* F8Down=Chord(G,Controller,Settings.PanelKey,10,6);
@@ -475,11 +553,16 @@ void AddTick(FPanelGraph& G)
         Actions->AddInputPin();
         auto* Down=Chord(G,Controller,C.Key,10,R+1);
         auto* Trigger=G.Math(TEXT("BooleanOR"),KeyPressed(G,Down,C.Held,11,R+1),14,R+1,G.Get(C.Request,13,R+2));
+        if(!C.Parents.IsEmpty()){
+            auto* Disabled=HiddenBy(G,C.Parents,9,R+2);
+            Trigger=G.Math(TEXT("BooleanAND"),Trigger,14,R+2,G.Math(TEXT("Not_PreBool"),Disabled,13,R+2));
+        }
         auto* Want=G.Branch(Actions->GetThenPinGivenIndex(BranchIndex++),Trigger,15,R);
-        if(C.Palette()){
+        if(C.Indexed()){
             auto* Plus=G.Math(TEXT("Add_IntInt"),G.Get(C.Hidden,14,R+3),15,R+3,nullptr,TEXT("1"));
-            auto* Next=G.Math(TEXT("Percent_IntInt"),Plus,16,R+3,nullptr,*FString::FromInt(C.Images.Num()));
+            auto* Next=G.Math(TEXT("Percent_IntInt"),Plus,16,R+3,nullptr,*FString::FromInt(C.Count()));
             auto* Selected=G.Set(Want->GetThenPin(),C.Hidden,17,R,Next);
+            if(C.Outfit())Selected=G.Set(Selected,TEXT("SPRefresh"),18,R+1,nullptr,TEXT("true"));
             G.Set(Selected,TEXT("bSPChanged"),18,R,nullptr,TEXT("true"));
             continue;
         }
@@ -489,7 +572,7 @@ void AddTick(FPanelGraph& G)
         Flow=G.Set(Flow,TEXT("bSPChanged"),18,R,nullptr,TEXT("true"));
         auto* Desired=G.Math(TEXT("Not_PreBool"),G.Get(C.Hidden,16,R+1),17,R+1);
         int32 X=18;
-        if(Settings.Routes.Num()==1)for(int32 Index:C.Slots)for(int32 L=0;L<Settings.LODs;L++){
+        if(Settings.Routes.Num()==1 && C.Parents.IsEmpty())for(int32 Index:C.Slots)for(int32 L=0;L<Settings.LODs;L++){
             auto* Show=G.Call(USkinnedMeshComponent::StaticClass(),TEXT("ShowMaterialSection"),X++,R,Mesh);
             G.Default(Show,TEXT("MaterialID"),*FString::FromInt(Index));G.Default(Show,TEXT("SectionIndex"),*FString::FromInt(Index));
             G.Default(Show,TEXT("LODIndex"),*FString::FromInt(L));G.Link(Desired,Show->FindPinChecked(TEXT("bShow")));
@@ -530,7 +613,7 @@ void AddTick(FPanelGraph& G)
     Open = SetPanelVisibility(G, G.Run(Open,ResetPosition), Border, TEXT("Visible"), 19, 5);
     Open=G.Set(Open,TEXT("SPRefresh"),20,5,nullptr,TEXT("true"));
     int32 XPos=21;
-    for(const auto& C:Settings.Controls)if(!C.Palette()){Open=RefreshStatus(C,G,Open,Mesh,G.Get(C.Status,XPos,7),XPos,5);XPos+=3;}
+    for(const auto& C:Settings.Controls)if(!C.Indexed()){Open=RefreshStatus(C,G,Open,Mesh,G.Get(C.Status,XPos,7),XPos,5);XPos+=3;}
     auto* Bookkeeping=HandleInput->GetThenPinGivenIndex(2);
     XPos=11;
     for(const auto& C:Settings.Controls){Bookkeeping=G.Set(Bookkeeping,C.Held,XPos,12,KeyDown(G,Controller,*C.Key,XPos,13));++XPos;}
@@ -538,6 +621,10 @@ void AddTick(FPanelGraph& G)
     G.Set(ClearRequests(G, Bookkeeping, 13, 12),TEXT("bSPPendingOpen"),14,12,nullptr,TEXT("false"));
     auto* Final=G.Invoke(HandleInput->GetThenPinGivenIndex(3),TEXT("SPFitPanel"),12,50);
     for(const auto& C:Settings.Controls)if(C.Palette())Final=G.Invoke(Final,C.Pick,12,53);
+    if(Settings.HasOutfits()){
+        auto* UI=G.Sequence(Final,12,55);
+        RefreshOutfits(G,UI->GetThenPinGivenIndex(0));Final=UI->GetThenPinGivenIndex(1);
+    }
     Final=G.Invoke(Final,TEXT("SPCommit"),13,50);UpdatePeers(G,Final,Border);
 }
 } // namespace
@@ -578,14 +665,18 @@ void SPAddPanelLogic(UWidgetBlueprint* BP)
     Finish = ClearRequests(G, Finish, 7, -7);
     for(const auto& C:SPSettings().Controls) Finish=G.Set(Finish,C.Held,9,-7,nullptr,TEXT("false"));
     Finish = G.Set(Finish, F8WasDown, 10, -7, nullptr, TEXT("false"));
-    for(const auto& C:SPSettings().Controls)if(C.Palette()){
+    for(const auto& C:SPSettings().Bindings)if(C.Palette()){
         Finish=G.Set(Finish,C.Cached,10,-8);
         if(C.SplitBase())Finish=G.Set(Finish,C.BackCached,10,-9);
-        Finish=G.Set(Finish,C.Loaded,10,-10,nullptr,TEXT("0"));
     }
+    for(const auto& C:SPSettings().Controls)if(C.Palette())Finish=G.Set(Finish,C.Loaded,10,-10,nullptr,TEXT("0"));
     Finish=G.Set(Finish, TargetMesh, 11, -7);
+    for(int J=0;J<SPSettings().Routes.Num();++J)Finish=G.Set(Finish,SPPeer(J),9+J,-9);
     Finish=G.Run(Finish,G.Array(TEXT("Array_Clear"),G.Get(TEXT("SPTargets"),11,-6),12,-7));
-    G.Run(Finish,G.Array(TEXT("Array_Clear"),G.Get(TEXT("SPStageActors"),12,-6),13,-7));
+    Finish=G.Run(Finish,G.Array(TEXT("Array_Clear"),G.Get(TEXT("SPStageActors"),12,-6),13,-7));
+    Finish=G.Set(Finish,TEXT("SPIdle"),14,-7,nullptr,TEXT("0"));
+    Finish=G.Set(Finish,TEXT("SPMisses"),15,-7,nullptr,TEXT("0"));
+    ClearPartSearch(G,Finish,16,-7);
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 }

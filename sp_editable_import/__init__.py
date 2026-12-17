@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""SP Forge 1.0.0, Blender 5.0 extension."""
+"""SP Forge 1.3.3, Blender 5.0 extension."""
 from pathlib import Path
 import bpy,json,re
 from bpy.props import StringProperty,BoolProperty,EnumProperty,CollectionProperty
@@ -38,7 +38,10 @@ class SPImport(bpy.types.Operator):
             existing=graph.board.members(ctx.scene,str(root))
             for item in existing:
                 if item.get('sp_tree') and not item['sp_tree'].get('board_v1'):graph.sync(item)
+            # Do not reinterpret an old .blend where the old ALL default was never stored.
+            new_scene=not ctx.scene.is_property_set('sp_textures') and not any(o.get('sp_origin') for o in ctx.scene.objects)
             objs=bridge.import_files(ctx,paths);ctx.view_layer.update()
+            if new_scene and objs:ctx.scene.sp_textures='BOUND'
             if not existing and len(objs)>1:graph.board.arrange(objs[0]['sp_tree'])
             for i,o in enumerate(objs):
                 if o.find_armature():o.find_armature().hide_set(True)
@@ -91,6 +94,7 @@ class SPPart(bpy.types.Operator):
                 if n.bl_idname==graph.MI:path=n.get('path');break
         if path not in instances:self.report({'ERROR'},'请先把当前材质连至原材质实例');return {'CANCELLED'}
         m=src.copy();m.name=self.title.strip() or 'Part'
+        graph.inherit_slot_origin(src,m)
         for k in ('sp_uid','sp_original_index','sp_slot_name','sp_part','sp_material_path'):
             if k in m:del m[k]
         obj.data.materials.append(m);obj.active_material_index=len(obj.material_slots)-1;bpy.ops.object.material_slot_assign();bpy.ops.object.mode_set(mode='OBJECT')
@@ -125,12 +129,13 @@ class SPMain(bpy.types.Panel):
         box.label(text=f"原槽 {len(meta['slots'])}   ·   UV {len(o.data.uv_layers)}   ·   骨骼 {meta['bone_count']}")
         if ctx.mode=='EDIT_MESH':box.operator('spforge.split',icon='ADD');return
         box.operator('spforge.refresh',text='接入当前旧工程' if not o.get('sp_manifest_digest') else '',icon='FILE_REFRESH')
-        if meta.get('source') and meta.get('slot_basis')!='仅导出段':
-            box.label(text='已读取同名网格 JSON',icon='CHECKMARK')
-        elif not meta.get('profile'):
-            box.label(text='等待同名网格 JSON · 放在模型旁自动补读',icon='INFO')
         warning=graph.warning_for(o)
         if warning:box.label(text=warning,icon='ERROR')
+        elif meta.get('source') and meta.get('slot_basis')!='仅导出段':
+            box.label(text='已读取同名网格 JSON',icon='CHECKMARK')
+        elif not meta.get('profile'):
+            box.label(text='等待同名骨骼网格 JSON · 放在模型旁自动补读',icon='INFO')
+            box.label(text=meta['name']+'.json',icon='FILE_TEXT')
         if not o.get('sp_tree'):return
         box.operator('wm.path_open',text='源目录  ·  '+Path(o['sp_root']).name,icon='FILE_FOLDER').filepath=o['sp_root']
         box.label(text=f"记录了 {len(meta['texture_baseline'])} 张贴图  ·  LOD0 编辑")
@@ -150,10 +155,10 @@ class SPConfig(bpy.types.Panel):
 
 CLASSES=(*graph.CLASSES,SPFile,SPDirectory,SPImport,SPSelectParts,SPSelect,SPPart,SPRefresh,SP_OT_view,build.SPBuild,build.SPCheck,SPMain,SPConfig)
 PROPS=dict(sp_folder=StringProperty(subtype='DIR_PATH'),sp_files=CollectionProperty(type=SPFile),sp_build_name=StringProperty(name='包名',default=''),
-    sp_variants=EnumProperty(name='部件变体',items=[('AUTO','自动映射 State 变体','沿用变体的原生部件与权重，匹配修改过的网格岛。手动选中的变体优先'),('SAME','统一使用当前造型','两个包使用同一套编辑后的几何与权重，将覆盖变体造型差异'),('OFF','仅导出指定网格','不自动添加未选中的变体')],default='AUTO'),
+    sp_variants=EnumProperty(name='部件变体',items=[('AUTO','自动映射 State 变体','保留变体造型，匹配编辑的网格岛，同槽映射改刷的权重。手动选中的变体优先'),('SAME','统一使用当前造型','普通网格和自动生成的变体共用同一份 FBX，完整覆盖造型和权重。手动选中的变体优先'),('OFF','仅导出指定网格','不自动添加未选中的变体')],default='AUTO'),
     sp_batch=BoolProperty(name='同时打包其他选中网格',default=False),sp_show_slots=BoolProperty(),sp_last=StringProperty(),sp_keep=BoolProperty(name='保留中间 FBX'),
     sp_check=BoolProperty(name='在 UE 中测试面板',default=True),sp_output=StringProperty(name='输出目录',subtype='DIR_PATH'),
-    sp_engine=StringProperty(name='UE 5.4',subtype='DIR_PATH',default=r'F:\UE_5.4'),sp_python=StringProperty(name='Python',subtype='FILE_PATH',default=r'C:\Python314\python.exe'),
+    sp_engine=StringProperty(name='UE 5.4',subtype='DIR_PATH',default=build.default_engine()),sp_python=StringProperty(name='Python',subtype='FILE_PATH',default=build.default_python()),
     sp_textures=EnumProperty(name='贴图',items=[('ALL','完整打包','角色目录 Textures 全部 PNG，自动排除像素总数小于 256×256 的小图'),('CHANGED','仅改动','对照导入时记录的内容哈希'),('NONE','仅网格','不覆盖原贴图'),('BOUND','仅所选部件贴图','仅收集所选网格材质实例 JSON 引用的本地 PNG 及配色，未导出的贴图沿用游戏原图')],default='ALL'))
 
 def menu(self,ctx):self.layout.operator('spforge.folder',text='白银之城 · 选择角色目录',icon='FILE_FOLDER')

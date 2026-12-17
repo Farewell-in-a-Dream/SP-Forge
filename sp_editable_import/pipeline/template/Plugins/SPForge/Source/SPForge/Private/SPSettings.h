@@ -16,38 +16,57 @@ inline FString SPPhysical(FString Key){
 inline bool SPHasMod(const FString& Key,const TCHAR* Mod){return Key.StartsWith(FString(Mod)+TEXT("+"));}
 struct FSPControl {
     int32 Route=0;
+    // Controls own one input edge, button and save field. Each binding has
+    // its own mesh, parameter names, ordered image list and texture caches.
+    TArray<int32> Members;
+    TArray<TArray<int32>> Choices;
+    TArray<FString> ChoiceNames;
+    // For an input to be active, every ancestor must select this branch.
+    TArray<TPair<FName,int32>> Parents;
+    FName Caption;
+    bool Outfit() const {return !Choices.IsEmpty();}
+    bool Indexed() const {return Outfit() || Palette();}
+    int32 Count() const {return Outfit()?Choices.Num():Images.Num();}
+    FString Identity;
     TArray<FString> Images, Parameters, BackParameters;
     FString BackImage;
     FName Cached, BackCached, Loaded, Pick;
     bool SplitBase() const {return !BackImage.IsEmpty();}
     bool Palette() const {return Images.Num()>1;}
-    FString Badge(int32 Index)const{return FString::Printf(TEXT("%d/%d"),Index+1,Images.Num());}
+    FString Badge(int32 Index)const{return FString::Printf(TEXT("%d/%d"),Index+1,Count());}
     FString Key, Title, FirstSlot;
     TArray<int32> Slots;
     FName Button, Request, Status, Held, Hidden, SaveField;
 };
+inline FName SPMask(int Slot){return FName(*FString::Printf(TEXT("bSPSectionHidden_%d"),Slot));}
+inline FName SPPeer(int Route){return FName(*FString::Printf(TEXT("SPIncomingMesh_%d"),Route));}
 struct FSPRoute {
+    FString HostClass;
     TArray<FString> Peers,SlotNames,Materials;
     TArray<TPair<int32,int32>> Mirrors;
+    // A slot is hidden if any test fails. INDEX_NONE is a plain boolean toggle.
+    TMap<int32,TArray<TPair<FName,int32>>> Visibility;
     int32 LODs=0,Original=0,First=INDEX_NONE;
 };
 struct FSPSettings {
     TArray<FSPRoute> Routes;
     int32 Local=INDEX_NONE;
     bool ReuseWidget=false;
-    const FSPControl& LocalFirst()const{return Controls[Routes[Local].First];}
+    const FSPControl& FirstBinding(const FSPRoute& R)const{return Bindings[R.First];}
+    const FSPControl& LocalFirst()const{return FirstBinding(Routes[Local]);}
     FString Mesh, Post, PanelKey, Character, Host, Widget;
     TArray<FString> Peers,SlotNames;
     bool ReuseHost=false;
-    TArray<FSPControl> Controls;
+    TArray<FSPControl> Controls, Bindings;
     TArray<TPair<int32,int32>> Mirrors;
     int32 LODs=0;
+    bool HasOutfits() const {return Controls.ContainsByPredicate([](const auto& C){return C.Outfit();});}
     bool HasColors() const {return Controls.ContainsByPredicate([](const auto& C){return C.Palette();});}
     FString Options() const {return FPackageName::GetLongPackagePath(Widget)+TEXT("/BP_SPOptions");}
     FString Helper() const {return FPackageName::GetLongPackagePath(Widget)+TEXT("/WBP_SPDisk");}
     FString SaveSlot() const {return FString::Printf(TEXT("SPForge_v2_%08X%08X"),FCrc::StrCrc32(*(FPackageName::GetLongPackagePath(Widget)+TEXT("/ABP_CloakHost"))),FCrc::StrCrc32(*Widget));}
     bool Load(){
-        Controls.Reset(); FString Raw; TSharedPtr<FJsonObject> Doc;
+        Controls.Reset();Bindings.Reset(); FString Raw; TSharedPtr<FJsonObject> Doc;
         if(!FFileHelper::LoadFileToString(Raw,*(FPaths::ProjectDir()/TEXT("plan.json"))) ||
            !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Raw),Doc)||!Doc.IsValid())return false;
         Mesh=Doc->GetStringField(TEXT("package")); Post=Doc->GetStringField(TEXT("post"));
@@ -67,12 +86,18 @@ struct FSPSettings {
             FSPRoute R;
             if(Spec==Doc){
                 Spec->TryGetStringArrayField(TEXT("peer_meshes"),R.Peers);
-                if(R.Peers.IsEmpty())R.Peers.Add(Mesh);
+                FString Space;
+            if(!Spec->TryGetStringField(TEXT("namespace"),Space)||!Space.StartsWith(TEXT("/Game/SPForge/")))return false;
+            R.HostClass=Space+TEXT("/ABP_CloakHost.ABP_CloakHost_C");
+            if(R.Peers.IsEmpty())R.Peers.Add(Mesh);
                 R.LODs=Spec->GetArrayField(TEXT("screens")).Num();
             }else{
                 if(!Spec->TryGetStringArrayField(TEXT("peers"),R.Peers))return false;
                 R.LODs=Spec->GetIntegerField(TEXT("lods"));
             }
+            FString Space;
+            if(!Spec->TryGetStringField(TEXT("namespace"),Space)||!Space.StartsWith(TEXT("/Game/SPForge/")))return false;
+            R.HostClass=Space+TEXT("/ABP_CloakHost.ABP_CloakHost_C");
             if(R.Peers.IsEmpty()||R.Peers.Num()>16||R.LODs<1||R.LODs>12)return false;
             if(R.Peers.Contains(Mesh)){if(Local!=INDEX_NONE)return false;Local=Routes.Num();}
             R.Original=Spec->GetIntegerField(TEXT("original_slots"));
@@ -112,27 +137,85 @@ struct FSPSettings {
                 if(C.Palette()){
                     if(Index>=Original||R.Materials[Index]!=Row->GetStringField(TEXT("material")))return false;
                 }else if(Index<Original)return false;
+                if(C.Slots.Contains(Index))return false;
                 C.Slots.Add(Index);
             }
             if(C.Slots.IsEmpty())return false;
-            if(R.First==INDEX_NONE)R.First=Controls.Num();
+            if(Kind==TEXT("outfit")){
+                TSet<int32> Used;
+                for(const auto& Value:Row->GetArrayField(TEXT("choices"))){
+                    const auto& Option=Value->AsObject();
+                    C.ChoiceNames.Add(Option->GetStringField(TEXT("label")));
+                    auto& Slots=C.Choices.AddDefaulted_GetRef();
+                    for(const auto& S:Option->GetArrayField(TEXT("slots"))){
+                        int32 Slot=S->AsNumber();
+                        if(!C.Slots.Contains(Slot)||Used.Contains(Slot))return false;
+                        Used.Add(Slot);Slots.Add(Slot);
+                    }
+                    if(Slots.IsEmpty())return false;
+                }
+                if(Used.Num()!=C.Slots.Num()||C.Count()<2)return false;
+            }else if(!Color&&!Kind.IsEmpty()&&Kind!=TEXT("toggle"))return false;
+            if(C.Key.IsEmpty() || C.Key==PanelKey)return false;
+            const int32 Existing=Controls.IndexOfByPredicate([&](const auto& Other){return C.Key==Other.Key;});
+            if(Existing!=INDEX_NONE && (!Color || Controls[Existing].Route!=J || !Controls[Existing].Palette() ||
+                    Controls[Existing].Images.Num()!=C.Images.Num()))return false;
+            if(R.First==INDEX_NONE)R.First=Bindings.Num();
             C.FirstSlot=R.SlotNames[C.Slots[0]];
-            const FString Id=FString::FromInt(Controls.Num());
+            const FString Id=FString::FromInt(Existing==INDEX_NONE?Controls.Num():Existing);
             C.Button=FName(*(TEXT("PartButton_")+Id)); C.Request=FName(*(TEXT("bPartRequest_")+Id));
             C.Status=FName(*(TEXT("PartStatus_")+Id)); C.Held=FName(*(TEXT("bPartHeld_")+Id));
             C.Hidden=FName(*(TEXT("bSPHidden_")+Id));
-            int Duplicate=0;for(const auto& Other:Controls)if(Other.Title==C.Title)++Duplicate;
-            C.SaveField=FName(*FString::Printf(TEXT("Toggle_%08X_%d"),FCrc::StrCrc32(*C.Title),Duplicate));
-            if(C.Palette()){
-                C.Hidden=FName(*(TEXT("SPChoice_")+Id));C.Cached=FName(*(TEXT("SPTexture_")+Id));
-                if(C.SplitBase())C.BackCached=FName(*(TEXT("SPBackTexture_")+Id));
+            if(Color){
+                const FString CacheId=FString::FromInt(Bindings.Num());
+                C.Hidden=FName(*(TEXT("SPChoice_")+Id));C.Cached=FName(*(TEXT("SPTexture_")+CacheId));
+                if(C.SplitBase())C.BackCached=FName(*(TEXT("SPBackTexture_")+CacheId));
                 C.Loaded=FName(*(TEXT("SPLoaded_")+Id));C.Pick=FName(*(TEXT("SPPick_")+Id));
-                const FString Identity=(J>0?R.Peers[0]+TEXT("|"):FString())+Row->GetStringField(TEXT("material"))+TEXT("|")+FString::Join(C.Images,TEXT("|"))+(C.SplitBase()?TEXT("|")+C.BackImage:FString());
-                C.SaveField=FName(*FString::Printf(TEXT("Palette_%08X"),FCrc::StrCrc32(*Identity)));
+                C.Identity=(J>0?R.Peers[0]+TEXT("|"):FString())+Row->GetStringField(TEXT("material"))+TEXT("|")+FString::Join(C.Images,TEXT("|"))+(C.SplitBase()?TEXT("|")+C.BackImage:FString());
+            }else if(C.Outfit()){
+                C.Hidden=FName(*(TEXT("SPOutfit_")+Id));C.Caption=FName(*(TEXT("Title_")+Id));
+                const FString Identity=R.Peers[0]+TEXT("|")+C.Key+TEXT("|")+C.Title+TEXT("|")+FString::Join(C.ChoiceNames,TEXT("|"));
+                C.SaveField=FName(*FString::Printf(TEXT("Outfit_%08X"),FCrc::StrCrc32(*Identity)));
+            }else{
+                int Duplicate=0;for(const auto& Other:Controls)if(Other.Title==C.Title)++Duplicate;
+                C.SaveField=FName(*FString::Printf(TEXT("Toggle_%08X_%d"),FCrc::StrCrc32(*C.Title),Duplicate));
             }
-            Controls.Add(C);
+            const int32 Group=Existing==INDEX_NONE?Controls.Add(C):Existing;
+            Controls[Group].Members.Add(Bindings.Add(MoveTemp(C)));
         }
-        for(const auto& R:Routes)if(R.First==INDEX_NONE)return false;
+        // Keep the single-instance identity unchanged. Reordering a list or
+        // changing a group's membership starts that group on its originals.
+        for(auto& C:Controls)if(C.Palette()){
+            TArray<FString> Parts;
+            for(int32 I:C.Members)Parts.Add(Bindings[I].Identity);
+            Parts.Sort();
+            const FString Identity=FString::Join(Parts,TEXT("||"));
+            C.SaveField=FName(*FString::Printf(TEXT("Palette_%08X"),FCrc::StrCrc32(*Identity)));
+            for(int32 I:C.Members)Bindings[I].SaveField=C.SaveField;
+        }
+        // Compile the hierarchy once. The widget and animation host must make
+        // the same decision and issue at most one visibility write per slot/LOD.
+        for(auto& C:Controls)if(!C.Palette()){
+            auto& R=Routes[C.Route];
+            for(const auto& Parent:Controls){
+                if(&Parent==&C || Parent.Route!=C.Route || !Parent.Outfit())continue;
+                const bool Overlaps=C.Slots.ContainsByPredicate([&](int Slot){return Parent.Slots.Contains(Slot);});
+                if(!Overlaps)continue;
+                if(C.Outfit() && Parent.Slots.Num()<C.Slots.Num())continue;
+                const int32 Option=Parent.Choices.IndexOfByPredicate([&](const auto& Group){
+                    return !C.Slots.ContainsByPredicate([&](int Slot){return !Group.Contains(Slot);});
+                });
+                if(Option==INDEX_NONE)return false;
+                C.Parents.Emplace(Parent.Hidden,Option);
+            }
+            for(int Slot:C.Slots){
+                auto& Tests=R.Visibility.FindOrAdd(Slot);
+                const int32 Option=C.Choices.IndexOfByPredicate([&](const auto& Group){return Group.Contains(Slot);});
+                if(!C.Outfit() && Tests.ContainsByPredicate([](const auto& Item){return Item.Value==INDEX_NONE;}))return false;
+                Tests.Emplace(C.Hidden,Option);
+            }
+        }
+        for(const auto& R:Routes)if(R.First==INDEX_NONE || R.Visibility.Num()!=R.Mirrors.Num())return false;
         return LODs>=1&&LODs<=12&&!Controls.IsEmpty()&&Controls.Num()<=32&&Host.StartsWith(TEXT("/Game/SPForge/"));
     }
 };

@@ -5,6 +5,7 @@ import json
 from .delivery import require
 
 MAT='SPForgeMaterial';MI='SPForgeInstance';SW='SPForgeSwitch';TREE='SPForgeNodeTree'
+GROUP='SPForgeMaterialGroup';GROUP_OUT='加入材质组';NODE_TYPES=(MAT,MI,SW,GROUP)
 
 def members(scene,root):
     return [o for o in scene.objects if o.type=='MESH' and not o.library and o.get('sp_root')==root and o.get('sp_id') and o.get('sp_manifest_digest')]
@@ -25,7 +26,7 @@ def create_frame(tree,obj,meta):
     frame.label=meta['name'];frame.label_size=25;frame.use_custom_color=True;frame.select=False
     colors=[(.105,.19,.27),(.18,.125,.265),(.10,.23,.19),(.255,.165,.095)]
     frame.color=colors[len(frames)%len(colors)]
-    edge=max((n.location_absolute.x+n.width for n in tree.nodes if n.bl_idname in (MAT,SW,MI)),default=-688)
+    edge=max((n.location_absolute.x+n.width for n in tree.nodes if n.bl_idname in NODE_TYPES),default=-688)
     frame.location=(edge+688 if frames else 0,0)
     return frame
 
@@ -34,15 +35,16 @@ def adopt_legacy(tree,old,frame):
     # link endpoints. The old data-block is left untouched when merging trees.
     mapping={};positions={}
     for n in list(old.nodes):
-        if n.bl_idname not in (MAT,MI,SW):continue
+        if n.bl_idname not in NODE_TYPES:continue
         pos=n.location_absolute.copy()
         if tree==old:t=n
         else:
             t=tree.nodes.new(n.bl_idname);t.width=n.width;t.label=n.label;t.color=n.color;t.hide=n.hide;t.mute=n.mute
             for k in ('uid','path','locked','missing','material_ref','target_name','base_file','back_file'):
                 if k in n:t[k]=n[k]
+            if n.bl_idname in (SW,MI,GROUP):t.caption=n.caption
             if n.bl_idname in (SW,MI):
-                t.caption=n.caption;t.modifier=n.modifier;t.hotkey=n.hotkey
+                t.modifier=n.modifier;t.hotkey=n.hotkey
                 if n.bl_idname==MI:
                     for c in n.colors:t.colors.add().filename=c.filename
             while len(t.inputs)<len(n.inputs):t.inputs.new('NodeSocketShader','新部件')
@@ -52,7 +54,8 @@ def adopt_legacy(tree,old,frame):
         for link in old.links:
             a=link.from_node;b=link.to_node
             if a not in mapping or b not in mapping:continue
-            i=list(b.inputs).index(link.to_socket);new=tree.links.new(mapping[a].outputs[0],mapping[b].inputs[i]);new.is_muted=link.is_muted
+            i=list(b.inputs).index(link.to_socket);j=list(a.outputs).index(link.from_socket)
+            new=tree.links.new(mapping[a].outputs[j],mapping[b].inputs[i]);new.is_muted=link.is_muted
     for n,pos in positions.items():
         mark(n,frame);n.location=pos
 
@@ -79,20 +82,54 @@ def connect(source,target):
     a=source.get('scope');b=target.get('scope')
     if a and b:require(a==b,'禁止跨部件连接 '+source.get('mesh','')+' → '+target.get('mesh',''))
     for node,scope in ((target,a),(source,b)):
-        if scope and node.bl_idname==SW and not node.get('scope'):
+        if scope and node.bl_idname in (SW,GROUP) and not node.get('scope'):
             frame=frame_for(node.id_data,scope)
             if frame:
                 pos=node.location_absolute.copy();mark(node,frame);node.location_absolute=pos
+
+def validate_route(source,pin,target,socket=None):
+    a,b=source.bl_idname,target.bl_idname
+    if pin.name==GROUP_OUT:
+        require(a in (MAT,SW) and b==GROUP,'「加入材质组」只能连到材质组')
+        require(not source.get('locked'),'锁定的原始材质球不能加入材质组')
+    else:
+        require((a,b) in ((MAT,MI),(MAT,SW),(SW,MI),(GROUP,SW)),
+                '材质球经可选切换连到原始实例，材质组连到切换节点')
+        if source.get('locked'):
+            require(b==MI and (socket is None or socket.name.startswith('原槽 ')),'锁定的原始材质球只能维持原始绑定')
+        elif b==MI and socket is not None:
+            require(not socket.name.startswith('原槽 '),'自定义部件不能占用锁定的原槽插口')
+
 
 def validate_links(tree,repair=False):
     # User-drawn wires bypass the Python add_link helper. Check them again at
     # compilation, even during the interval before the next editor timer.
     bad=[]
+    pending=[]
+
+    def reject(link,exc):
+        if not repair:raise exc
+        tree.links.remove(link);bad.append(str(exc))
+
     for link in list(tree.links):
-        try:connect(link.from_node,link.to_node)
+        try:
+            validate_route(link.from_node,link.from_socket,link.to_node,link.to_socket)
+            pending.append(link)
         except ValueError as exc:
-            if not repair:raise
-            tree.links.remove(link);bad.append(str(exc))
+            reject(link,exc)
+    # A nested branch may be wired bottom-up or top-down. Leave neither order
+    # dependent on the timer firing between edits to individual links.
+    while pending:
+        waiting=[]
+        for link in pending:
+            source,target=link.from_node,link.to_node
+            if not source.get('scope') and not target.get('scope'):
+                waiting.append(link)
+                continue
+            try:connect(source,target)
+            except ValueError as exc:reject(link,exc)
+        if len(waiting)==len(pending):break
+        pending=waiting
     if bad:tree['wire_notice']=bad[-1]
     return bad
 
@@ -133,16 +170,21 @@ def arrange(tree):
     import math
     frames=[n for n in tree.nodes if n.bl_idname=='NodeFrame' and n.get('scope')]
     columns=max(1,math.ceil(math.sqrt(len(frames))))
+    positions={MAT:-460,SW:-185,MI:300}
+    if any(n.bl_idname==GROUP for n in tree.nodes):positions.update({GROUP:680,'outfit':969})
+    stride=1710 if GROUP in positions else 1290
     y=0;depth=0
     for i,f in enumerate(frames):
         if i%columns==0:y-=depth;depth=0
-        f.location=((i%columns)*1290,y);ys={MAT:260,MI:260,SW:260}
+        f.location=((i%columns)*stride,y);ys=dict.fromkeys(positions,260)
         for n in tree.nodes:
             if n.bl_idname not in ys or n.get('scope')!=f['scope']:continue
-            n.parent=f;n.location=({MAT:-460,SW:-185,MI:300}[n.bl_idname],ys[n.bl_idname])
-            if n.bl_idname==MI:ys[MI]-=instance_step(n)
-            elif n.bl_idname==SW:ys[SW]-=155+24*len(n.inputs)
-            else:ys[MAT]-=146
+            column=n.bl_idname
+            if column==SW and GROUP in positions and any(l.from_node.bl_idname==GROUP for s in n.inputs for l in s.links):column='outfit'
+            n.parent=f;n.location=(positions[column],ys[column])
+            if column==MI:ys[column]-=instance_step(n)
+            elif column in (SW,GROUP,'outfit'):ys[column]-=155+24*len(n.inputs)
+            else:ys[column]-=146
         depth=max(depth,450-min(ys.values()))
 
 def view(ctx,win,area,tree):

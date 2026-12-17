@@ -2,11 +2,12 @@
 Only reads local build products. No reference mod content is packaged.
 """
 from sp54layout import *
-from sp_profile import as_sp_mesh,preflight
+from sp_profile import as_sp_mesh,preflight,versions
 from sp_global import _parse_name_batch
 from sp_packageid import _cityhash64_package as city, _hash_pair, _shift_mix, _K2, _MASK64, package_id
 from inspect_body import blake3
 from hair_profile import COMPONENT_SETTINGS, DYNAMIC_OPERATION, DYNAMIC_PARAMS, DYNAMIC_SLOTS, hair_slots, verify_hair_profile
+from hair_sampling import NIAGARA_VERSION, SAMPLING_TYPES, build_sampling_regions, encode_sampling
 import json, sys, shutil, zipfile
 
 def u(v):return pack('<I',v)
@@ -69,7 +70,11 @@ def make_mesh(a,screens,physics,plan=None):
  orders=b'\1'*m
  settings=dict.fromkeys(('bSetCastInsetShadow','bShadowGroupRoot','bNeverCullShadow','bUseHalfVectorFactor'),True)
  manual_sort=True
+ absent=set(hair.get('absent',())) if hair else set()
+ empty=set(hair.get('empty',())) if hair else set()
  dynamic_slots=b''
+ sampling_data=None
+ lo=old['first'];start,end=lo['start'],lo['end'];lod_bytes=e[start:end]
  if hair is not None:
   check([s[0] for s in old['slots']]==[s['slot'] for s in plan['slots']],'hair slot order differs from plan')
   resolved=hair_slots(plan)
@@ -86,7 +91,19 @@ def make_mesh(a,screens,physics,plan=None):
                       tag('Operation',DYNAMIC_OPERATION,name(row['Operation']),arity=(2,1,0,0))+
                       name('None'))
    items.append(tag('ParamInfos',DYNAMIC_PARAMS,u(len(parameters))+b''.join(parameters))+name('None'))
-  dynamic_slots=tag('MaterialSlotDynamicParameters',DYNAMIC_SLOTS,u(m)+b''.join(items))
+  if 'MaterialSlotDynamicParameters' not in absent:
+   dynamic_slots=tag('MaterialSlotDynamicParameters',DYNAMIC_SLOTS,u(0) if 'MaterialSlotDynamicParameters' in empty else u(m)+b''.join(items))
+  sections=bytearray(lod_bytes)
+  for section,slot in zip(sec,resolved,strict=True):
+   flags=slot.get('section_flags')
+   if flags is not None:
+    struct.pack_into('<II',sections,section['visibility_offset']-start,flags['bCastShadow'],flags['bVisibleInRayTracing'])
+  lod_bytes=bytes(sections)
+  sampling=hair.get('sampling')
+  if sampling is not None:
+   check(versions(a).get(NIAGARA_VERSION,(None,))[0]==1,'expected UE 5.4 Niagara skeletal sampling version')
+   regions=build_sampling_regions(sampling,plan['slots'],resolved,sec,old['bones'])
+   sampling_data=encode_sampling(regions,nl,tag,name)
 
  # Use the edited mesh bounds for all sections and regenerated LODs.
  center=b''.join(vec('CenterPoint',s['center'])+vec('HalfLocalBounds',s['extent'])+name('None') for s in sec)
@@ -98,18 +115,25 @@ def make_mesh(a,screens,physics,plan=None):
   if k=='LODInfo':
    properties+=arr('LODCenterPoints','LODCenterPoint',nl,perlod*nl)
    properties+=replace(k,make_lod_fields(z[k][-1],names,screens,m,hair['cpu_access'] if hair is not None else None))
+  elif k=='SamplingInfo' and hair is not None and sampling_data is None:
+   continue  # No authored sampling information. Discard the cooker’s one-LOD template.
+  elif k=='SamplingInfo' and sampling_data is not None:
+   check(z[k][3]==list(SAMPLING_TYPES) and z[k][4]==0,'unexpected source SamplingInfo tag')
+   properties+=replace(k,sampling_data)
   else:properties+=tagbytes(k)
   if k=='Skeleton':
    properties+=dynamic_slots
-   properties+=tag('MaterialSlotRenderOrders',['ArrayProperty','ByteProperty'],u(m)+orders)
-   properties+=tag('ComponentPreSettings',COMPONENT_SETTINGS,b''.join(boolean(key,value) for key,value in settings.items())+name('None'))
-  if k==manual_sort_after:properties+=boolean('bEnableManualSort',manual_sort)
+   if 'MaterialSlotRenderOrders' not in absent:
+    properties+=tag('MaterialSlotRenderOrders',['ArrayProperty','ByteProperty'],u(0) if 'MaterialSlotRenderOrders' in empty else u(m)+orders)
+   if 'ComponentPreSettings' not in absent:properties+=tag('ComponentPreSettings',COMPONENT_SETTINGS,b''.join(boolean(key,value) for key,value in settings.items())+name('None'))
+  if k==manual_sort_after and 'bEnableManualSort' not in absent:properties+=boolean('bEnableManualSort',manual_sort)
   if k==rendering_after:
    properties+=tag('RenderingPhysicsAsset',['ObjectProperty'],si(impindex))
- properties+=name('None');lo=old['first'];start,end=lo['start'],lo['end'];check(e[end:]==b'\1\1'+bytes(4) and e[start-4:start]==u(1),'nonstandard inline source')
+ if sampling_data is not None and 'SamplingInfo' not in z:properties+=tag('SamplingInfo',SAMPLING_TYPES,sampling_data)
+ properties+=name('None');check(e[end:]==b'\1\1'+bytes(4) and e[start-4:start]==u(1),'nonstandard inline source')
  # Strip flags, resource flags, empty bulk map handle 0, 6 empty arrays, then the 28-byte Nanite summary.
  empty=bytes([5,0])+u(0)+u(0)+u(0)*6+bytes(28);check(len(empty)==62,'Nanite record length')
- export=bytes(properties)+e[p:start-4]+u(nl)+e[start:end]*nl+empty+bytes([nl,nl])+u(0)
+ export=bytes(properties)+e[p:start-4]+u(nl)+lod_bytes*nl+empty+bytes([nl,nl])+u(0)
  st=72+20*U('<I',a,68)[0];check(a[h[6]-8:h[6]]==q(0),'source already uses bulk map')
  header=bytearray(a[:st]+expand_names(a[st:bulk],new));pad=(-len(header))%8
  header+=q(pad)+bytes(pad)+q(32)+pack('<qqqII',len(export)-58,-1,0,0,0)
@@ -123,7 +147,7 @@ def make_mesh(a,screens,physics,plan=None):
  for i,piece in enumerate([public,imports,exports,bundle,dep,indices,paths_bin],6):
   h[i]=len(header);header.extend(piece)
  h[1]=len(header);struct.pack_into('<13I',header,0,*h);result=as_sp_mesh(bytes(header)+export+a[-4:])
- d=decode(result);check(d['first']['sha256']==old['first']['sha256'] and d['slots']==old['slots'] and d['n']==nl,'mesh mismatch')
+ d=decode(result);check(d['first']['sha256']==hashlib.sha256(lod_bytes).hexdigest() and d['slots']==old['slots'] and d['n']==nl,'mesh mismatch')
  preflight(result,d)
  if hair is not None:verify_hair_profile(result,plan,decoded=d)
  return result,paths

@@ -10,11 +10,12 @@ void Label(FPanelGraph& G,Pin In,const FSPControl& C,Pin Text,int Y){
 void Install(UWidgetBlueprint* BP){
     if(!SPSettings().HasColors())return;
     FEdGraphPinType Num;Num.PinCategory=UEdGraphSchema_K2::PC_Int;
-    for(const auto& C:SPSettings().Controls)if(C.Palette()){
-        AddVariable(BP,C.Cached,UTexture2D::StaticClass());
-        if(C.SplitBase())AddVariable(BP,C.BackCached,UTexture2D::StaticClass());
-        FBlueprintEditorUtils::AddMemberVariable(BP,C.Loaded,Num,TEXT("0"));
+    for(const auto& B:SPSettings().Bindings)if(B.Palette()){
+        AddVariable(BP,B.Cached,UTexture2D::StaticClass());
+        if(B.SplitBase())AddVariable(BP,B.BackCached,UTexture2D::StaticClass());
     }
+    for(const auto& C:SPSettings().Controls)if(C.Palette())
+        FBlueprintEditorUtils::AddMemberVariable(BP,C.Loaded,Num,TEXT("0"));
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
     for(const auto& C:SPSettings().Controls)if(C.Palette()){
         auto* Entry=SPFunction(BP,C.Pick);FPanelGraph G(Entry->GetGraph());
@@ -24,48 +25,52 @@ void Install(UWidgetBlueprint* BP){
         G.Link(Choice,Control->FindPinChecked(TEXT("Value")));G.Default(Control,TEXT("Min"),TEXT("0"));
         G.Default(Control,TEXT("Max"),*FString::FromInt(C.Images.Num()-1));
         Pin Go=G.Set(Changed->GetThenPin(),C.Hidden,3,0,Control->GetReturnValuePin());
-        Pin Path=nullptr;Pin Text=nullptr;
+        Pin Text=nullptr;
         for(int32 I=1;I<C.Images.Num();++I){
-            auto* Selected=G.Math(TEXT("EqualEqual_IntInt"),Choice,3,I+2,nullptr,*FString::FromInt(I));
-            auto Full=[&](int32 Id){return C.Images[Id]+TEXT(".")+FPackageName::GetShortName(C.Images[Id]);};
-            auto* S=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),5,I+2);
-            G.Default(S,TEXT("A"),*Full(I));G.Link(Selected,S->FindPinChecked(TEXT("bPickA")));
-            if(Path)G.Link(Path,S->FindPinChecked(TEXT("B")));else G.Default(S,TEXT("B"),*Full(0));
-            Path=S->GetReturnValuePin();
+            auto* Is=G.Math(TEXT("EqualEqual_IntInt"),Choice,3,I+2,nullptr,*FString::FromInt(I));
             auto* T=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectText"),16,I+2);
-            G.DefaultText(T,TEXT("A"),*C.Badge(I));G.Link(Selected,T->FindPinChecked(TEXT("bPickA")));
+            G.DefaultText(T,TEXT("A"),*C.Badge(I));G.Link(Is,T->FindPinChecked(TEXT("bPickA")));
             if(Text)G.Link(Text,T->FindPinChecked(TEXT("B")));else G.DefaultText(T,TEXT("B"),*C.Badge(0));
             Text=T->GetReturnValuePin();
         }
-        // Publish the pair only after both loads succeed. A new colour shares
-        // one texture between both faces. Only the original may need two.
-        auto LoadTexture=[&](Pin Start,Pin SelectedPath,const FString& Fixed,int X,int Y){
-            auto* Make=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftObjectPath"),X,Y+1);
-            if(SelectedPath)G.Link(SelectedPath,Make->FindPinChecked(TEXT("PathString")));
-            else G.Default(Make,TEXT("PathString"),*(Fixed+TEXT(".")+FPackageName::GetShortName(Fixed)));
-            auto* Soft=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftObjPathToSoftObjRef"),X+1,Y+1);
+        // Load all distinct images into function-local pins. If any fails,
+        // restore the shared index before publishing any member's new cache.
+        TArray<TPair<FName,Pin>> Pending;
+        int Y=0;
+        auto Resolve=[&](const TArray<FString>& Images,FName Destination){
+            Pin Path=nullptr;
+            auto Full=[](const FString& P){return P+TEXT(".")+FPackageName::GetShortName(P);};
+            for(int32 I=1;I<Images.Num();++I){
+                auto* Is=G.Math(TEXT("EqualEqual_IntInt"),Choice,4,Y+I+1,nullptr,*FString::FromInt(I));
+                auto* S=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),5,Y+I+1);
+                G.Default(S,TEXT("A"),*Full(Images[I]));G.Link(Is,S->FindPinChecked(TEXT("bPickA")));
+                if(Path)G.Link(Path,S->FindPinChecked(TEXT("B")));else G.Default(S,TEXT("B"),*Full(Images[0]));
+                Path=S->GetReturnValuePin();
+            }
+            auto* Make=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftObjectPath"),7,Y+1);
+            G.Link(Path,Make->FindPinChecked(TEXT("PathString")));
+            auto* Soft=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftObjPathToSoftObjRef"),8,Y+1);
             G.Link(Make->GetReturnValuePin(),Soft->FindPinChecked(TEXT("SoftObjectPath")));
-            auto* Load=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("LoadAsset_Blocking"),X+2,Y);
+            auto* Load=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("LoadAsset_Blocking"),9,Y);
             G.Link(Soft->GetReturnValuePin(),Load->FindPinChecked(TEXT("Asset")));
-            auto* Cast=G.AsMesh(G.Run(Start,Load),Load->GetReturnValuePin(),X+3,Y,UTexture2D::StaticClass());
-            auto* Undo=G.Set(Cast->GetInvalidCastPin(),C.Hidden,X+4,Y-3,Current);
+            auto* Cast=G.AsMesh(G.Run(Go,Load),Load->GetReturnValuePin(),10,Y,UTexture2D::StaticClass());
+            auto* Undo=G.Set(Cast->GetInvalidCastPin(),C.Hidden,11,Y-3,Current);
             Label(G,Undo,C,nullptr,Y-3);
-            return Cast;
+            Go=Cast->GetValidCastPin();Pending.Emplace(Destination,Cast->GetCastResultPin());
+            Y+=Images.Num()+5;
         };
-        auto* Front=LoadTexture(Go,Path,FString(),7,0);
-        auto Commit=[&](Pin Start,Pin Back,int Y){
-            Pin Store=G.Set(Start,C.Cached,15,Y,Front->GetCastResultPin());
-            if(Back)Store=G.Set(Store,C.BackCached,16,Y,Back);
-            Store=G.Set(Store,C.Loaded,17,Y,Choice);
-            Store=G.Set(Store,TEXT("SPRefresh"),18,Y,nullptr,TEXT("true"));
-            Label(G,Store,C,Text,Y);
-        };
-        if(C.SplitBase()){
-            auto* Restore=G.Branch(Front->GetValidCastPin(),G.Math(TEXT("EqualEqual_IntInt"),Choice,10,1,nullptr,TEXT("0")),11,0);
-            auto* Back=LoadTexture(Restore->GetThenPin(),nullptr,C.BackImage,11,-7);
-            Commit(Back->GetValidCastPin(),Back->GetCastResultPin(),-7);
-            Commit(Restore->GetElsePin(),Front->GetCastResultPin(),0);
-        }else Commit(Front->GetValidCastPin(),nullptr,0);
+        for(int32 Id:C.Members){
+            const auto& B=SPSettings().Bindings[Id];
+            Resolve(B.Images,B.Cached);
+            if(B.SplitBase()){
+                auto Back=B.Images;Back[0]=B.BackImage;Resolve(Back,B.BackCached);
+            }
+        }
+        int X=13;
+        for(auto& Pair:Pending)Go=G.Set(Go,Pair.Key,X++,Y,Pair.Value);
+        Go=G.Set(Go,C.Loaded,X++,Y,Choice);
+        Go=G.Set(Go,TEXT("SPRefresh"),X,Y,nullptr,TEXT("true"));
+        Label(G,Go,C,Text,Y);
     }
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 }

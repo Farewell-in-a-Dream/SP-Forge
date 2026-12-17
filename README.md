@@ -2,9 +2,11 @@
 
 Build Silver Palace character mods from Blender. Edit a body or hairstyle, connect materials to the original game slots, and package the selected meshes into a single mod. You can add hotkeys and color choices without opening the Unreal Editor interface.
 
-**[Download SP Forge for Blender](https://github.com/Hajimicat-1/SP-Forge/releases/download/v1.0.0/sp_editable_import-1.0.0.zip)**  ·  [User guide](USER_GUIDE.md)  ·  [Release notes](https://github.com/Hajimicat-1/SP-Forge/releases/tag/v1.0.0)
+**[Download SP Forge for Blender](https://github.com/Hajimicat-1/SP-Forge/releases/download/v1.3.3/sp_editable_import-1.3.3.zip)**  ·  [User guide](USER_GUIDE.md)  ·  [Release notes](https://github.com/Hajimicat-1/SP-Forge/releases/tag/v1.3.3)
 
 The Blender interface is in **Simplified Chinese**. This guide describes the controls in English by position, icon and menu order.
+
+**Game compatibility** — Direct loading from `~mods` failed in a reported test on game version 1.0.0.31. SP Forge builds and checks packages offline. It does not provide a game loader. The team preview update still needs in-game confirmation.
 
 ## What to install
 
@@ -27,6 +29,10 @@ UE includes the two Epic plugins the build uses. The ZIP contains the source for
 See the [illustrated control map](USER_GUIDE.md#find-the-controls), [body and hair recipes](USER_GUIDE.md#choose-what-to-package) and [troubleshooting guide](USER_GUIDE.md#troubleshooting).
 
 ## Features and scope
+
+- Switch complete outfits with a master switch. Each outfit keeps its own part settings.
+- Link color presets with one hotkey when the material instances belong to the same mesh and have equal preset counts.
+- Normalize painted weights on export. Influences below `0.02` are discarded. Vertices that lose every influence borrow weights from the edited mesh.
 
 - Connect a custom material directly to its original material instance to follow that slot's visibility. Add a switch only for parts that need independent control.
 - Export a hairstyle on its own, or select it alongside the body. Filter textures by the selected parts and deduplicate shared files.

@@ -299,7 +299,13 @@ def make_object(ctx, col, rigs, path, lod_index=0, scale=0.01, merge=True, morph
     meta['layout']=layout
     has_profile=apply_known_profile(meta,model,digest,lod,lod_index)
     warnings=list(meta["warnings"])
-    slots,face_slot,confidence=map_slots(lod,meta,warnings)
+    skeleton_path=long_package(getattr(getattr(sk,'metadata',None),'skeleton_path',''))
+    if skeleton_path and meta['skeleton'] and skeleton_path.casefold()!=meta['skeleton'].casefold():
+        warnings.append('SkeletalMesh 属性 JSON 的骨架与源网格不一致，已保留导出段。')
+        slots,face_slot,confidence=map_slots(lod,{'slots':[]},warnings)
+        meta['skeleton']=skeleton_path
+    else:
+        slots,face_slot,confidence=map_slots(lod,meta,warnings)
     meta.pop('lod_sections',None)
     if has_profile:
         confidence="按已核对的源文件匹配"
@@ -387,12 +393,11 @@ def make_object(ctx, col, rigs, path, lod_index=0, scale=0.01, merge=True, morph
                 xyz[d.vertex_index]+=d.position
             key.data.foreach_set("co",xyz.ravel())
             key.value=0
-    skeleton_path=getattr(getattr(sk,'metadata',None),'skeleton_path','') or ''
     mesh.update()
     meta.update({"name":name,"file":str(path),"sha256":digest,"ueformat":version,"slot_basis":confidence,
                  "object_path":getattr(model,"object_path",""),"sockets":getattr(sk,"socket_count",0),
                  "virtual_bones":getattr(sk,"virtual_bone_count",0),
-                 "skeleton":meta["skeleton"] or package(skeleton_path), "slot_source":meta.get("slots",[]),
+                 "skeleton":meta["skeleton"] or skeleton_path, "slot_source":meta.get("slots",[]),
                  "slots":slots,"scale":scale,"lod_index":lod_index,"lod_name":lod.name,
                  "lod_count":len(model.lods),"vertex_count":len(lod.vertices),"triangles":len(lod.indices),
                  "uv_count":len(lod.uvs),"color_count":len(lod.colors),"warnings":warnings,
@@ -429,9 +434,8 @@ def audit(obj):
             report.append("骨骼数量或绑定异常")
         else:
             from .skin_weights import plan_weights
-            source=(meta['file'],meta['sha256']) if meta.get('ueformat')==10 else None
             try:
-                plan_weights(obj,source)
+                plan_weights(obj)
             except ValueError as exc:
                 report.append(str(exc))
     return report

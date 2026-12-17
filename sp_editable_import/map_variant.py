@@ -7,6 +7,7 @@ import numpy as np
 import bpy
 from mathutils import Matrix,Quaternion,kdtree
 from v10 import read_v10
+from skin_weights import filtered_row
 
 
 def require(ok,why):
@@ -73,16 +74,16 @@ def changed_faces(obj,source,fi,vi):
     valid=(vi>=0)&(vi<len(orig.vertices));safe=np.where(valid,vi,0)
     co=data(mesh.vertices,'co',3,np.float32)
     moved=(~valid)|(np.max(np.abs(orig.vertices[safe]-co),axis=1)>1e-7)
+    repainted=np.zeros(len(mesh.vertices),dtype=bool)
     weights=[defaultdict(float) for _ in orig.vertices]
     for bi,j,w in orig.weights:
         if w:weights[j][bones[bi].name]+=w
     groups={g.index:g.name for g in obj.vertex_groups if g.name in obj.find_armature().data.bones}
     for j,v in enumerate(mesh.vertices):
         old=weights[safe[j]];current={groups[t.group]:t.weight for t in v.groups if t.group in groups and t.weight>0}
-        # Compare relative influences, independent of source quantization.
-        total=sum(old.values())
-        if total and abs(total-1)>1e-7:old={k:w/total for k,w in old.items()}
-        if old.keys()!=current.keys() or any(abs(w-current[k])>1e-6 for k,w in old.items()):moved[j]=True
+        # Compare against the same cutoff used on the disposable snapshot.
+        old=filtered_row(old)
+        if old.keys()!=current.keys() or any(abs(w-current[k])>1e-6 for k,w in old.items()):repainted[j]=True
     loops=data(mesh.loops,'vertex_index');corners=safe[loops];dirty=moved[loops]
     for layer,uv in zip(mesh.uv_layers,orig.uvs):
         dirty |= np.max(np.abs(data(layer.data,'uv',2,np.float32)-uv[corners]),axis=1)>2e-6
@@ -106,12 +107,12 @@ def changed_faces(obj,source,fi,vi):
     if len(orig.normals):
         diff=np.linalg.norm(actual[offsets[:,None]+np.arange(3)]-expected[index],axis=2)
         changed |= (diff>.001).any(axis=1)
-    return changed
+    return changed,repainted
 
 
 def select_parts(obj,source,target,materials):
     a=source.lods[0];b=target.lods[0];fi,vi=original_ids(obj.data,a)
-    dirty=changed_faces(obj,source,fi,vi);keep=(fi<0)|(fi>=len(a.indices))
+    dirty,repainted=changed_faces(obj,source,fi,vi);keep=(fi<0)|(fi>=len(a.indices))
     valid=np.flatnonzero(~keep);by_id=np.full(len(a.indices),-1,dtype=np.int32);by_id[fi[valid]]=valid
     freq=np.bincount(fi[valid],minlength=len(a.indices));duplicated=freq>1
     extras=valid[duplicated[fi[valid]]];copies=defaultdict(list)
@@ -143,10 +144,45 @@ def select_parts(obj,source,target,materials):
                     slots[found[0]]=-1;keep[indices]=True
                     if len(indices):edited+=1
                     else:removed+=1
-    return slots,keep,dict(islands=mapped,edited_islands=edited,removed_islands=removed,whole_slots=whole,changed_faces=int(dirty.sum()))
+    transfers=map_paint(obj,a,b,fi,slots,keep,repainted) if repainted.any() else {}
+    return slots,keep,transfers,dict(weight_transfers=len(transfers),islands=mapped,edited_islands=edited,removed_islands=removed,whole_slots=whole,changed_faces=int(dirty.sum()))
 
 
-def assemble(obj,target,slots,keep,materials):
+def map_paint(obj,base,target,fi,slots,keep,repainted):
+    """Project paint-only edits onto native State geometry, per original slot.
+
+    Edited geometry already carries its own weights. Keep untouched State areas
+    native by comparing against all donors, including unmodified ones.
+    """
+    mesh=obj.data
+    loops=data(mesh.loops,'vertex_index');starts=data(mesh.polygons,'loop_start')
+    uv=data(mesh.uv_layers[0].data,'uv',2,np.float32)
+    assigned={}
+    for a,b in zip(base.materials,target.materials,strict=True):
+        x=a.first_index//3;y=b.first_index//3
+        rows=np.flatnonzero((fi>=x)&(fi<x+a.num_faces)&~keep)
+        if not len(rows):continue
+        # Only clean native triangles reach this path. At seams use the UV of
+        # the closest matching corner to break ties in the rest-pose positions.
+        corners=(starts[rows,None]+np.arange(3)).ravel()
+        donors,first=np.unique(loops[corners],return_index=True)
+        if not repainted[donors].any():continue
+        donor_uv=uv[corners[first]]
+        tree=kdtree.KDTree(len(donors))
+        for i,v in enumerate(donors.tolist()):tree.insert(mesh.vertices[v].co,i)
+        tree.balance()
+        faces=np.flatnonzero(slots[y:y+b.num_faces]>=0)+y
+        for j in np.unique(target.indices[faces]).tolist():
+            pos=target.vertices[j];_,index,distance=tree.find(pos)
+            matches=tree.find_range(pos,distance*1.000001+1.e-8)
+            if len(matches)>1:
+                _,_,index=min((d,float(np.linalg.norm(donor_uv[i]-target.uvs[0][j])),i) for _,i,d in matches)
+            score=(distance,int(donors[index]))
+            if j not in assigned or score<assigned[j]:assigned[j]=score
+    return {j:v for j,(_,v) in assigned.items() if repainted[v]}
+
+
+def assemble(obj,target,slots,keep,materials,transfers):
     old=obj.data;lod=target.lods[0];native=np.flatnonzero(slots>=0);edited=np.flatnonzero(keep)
     loop_ids=data(old.loops,'vertex_index');starts=data(old.polygons,'loop_start');counts=data(old.polygons,'loop_total')
     corner=np.flatnonzero(np.repeat(keep,counts));vsrc,inv=np.unique(loop_ids[corner],return_inverse=True)
@@ -170,26 +206,26 @@ def assemble(obj,target,slots,keep,materials):
     # Store influences by bone name. Group indices are local to the two objects.
     records=defaultdict(list);remap=np.full(len(lod.vertices),-1,np.int32);remap[vdst]=np.arange(len(vdst))
     for bi,vi,w in lod.weights:
-        if remap[vi]>=0 and w>0:records[target.skeleton.bones[bi].name,w].append(int(remap[vi]))
-    for j,v in enumerate(vsrc,len(vdst)):
+        if remap[vi]>=0 and vi not in transfers and w>0:records[target.skeleton.bones[bi].name,w].append(int(remap[vi]))
+    projected={int(remap[j]):v for j,v in transfers.items()}
+    native_indices=set(range(len(vdst)))-projected.keys()
+    projected.update(enumerate(vsrc,len(vdst)))
+    for j,v in projected.items():
         for g in old.vertices[int(v)].groups:
             if g.weight>0:records[names[g.group],g.weight].append(j)
     for (name,w),group in records.items():
         vg=obj.vertex_groups.get(name) or obj.vertex_groups.new(name=name);vg.add(group,w,'REPLACE')
     new.update()  # The FBX snapshot validates actual bone groups after assembly.
-    return np.r_[slots[native],materials[edited]].astype(np.int32)
+    return np.r_[slots[native],materials[edited]].astype(np.int32),native_indices
 
 
 def build_variant(obj,plan,materials):
     spec=plan['variant'];target=read_source(plan,plan['character_path'],plan['source_sha256'])
     source=read_source(plan,spec['source'],spec['source_sha256']);info=dict(mode=spec['mode'],source=spec['source'])
-    if spec['mode']=='AUTO':
-        slots,keep,details=select_parts(obj,source,target,materials)
-        info.update(**details,native_faces=int((slots>=0).sum()),edited_faces=int(keep.sum()))
-        materials=assemble(obj,target,slots,keep,materials)
-    else:
-        require(spec['mode']=='SAME','未知变体模式')
-        info.update(native_faces=0,edited_faces=len(materials))
+    require(spec['mode']=='AUTO','只有自动映射模式需要匹配变体部件')
+    slots,keep,transfers,details=select_parts(obj,source,target,materials)
+    info.update(**details,native_faces=int((slots>=0).sum()),edited_faces=int(keep.sum()))
+    materials,native_indices=assemble(obj,target,slots,keep,materials,transfers)
     rig=obj.find_armature();bpy.context.view_layer.objects.active=rig
     bpy.ops.object.mode_set(mode='EDIT')
     try:
@@ -203,4 +239,4 @@ def build_variant(obj,plan,materials):
     info['triangles']=np.bincount(materials,weights=sizes,minlength=len(plan['slots'])).astype(int).tolist()
     require(len(info['triangles'])==len(plan['slots']),'合并后槽位越界')
     print('SP_MAPPING',info,flush=True)
-    return materials,info
+    return materials,info,native_indices
