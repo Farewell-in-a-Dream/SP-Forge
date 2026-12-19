@@ -7,6 +7,11 @@
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimNode_LinkedInputPose.h"
 #include "AnimGraphNode_Root.h"
+#include "AnimGraphNode_AnimDynamics.h"
+#include "AnimGraphNode_ModifyBone.h"
+#include "AnimGraphNode_ApplyLimits.h"
+#include "AnimGraphNode_LocalToComponentSpace.h"
+#include "AnimGraphNode_ComponentToLocalSpace.h"
 #include "AnimGraphNode_LinkedInputPose.h"
 #include "AnimGraphNode_LinkedAnimGraph.h"
 #include "Blueprint/UserWidget.h"
@@ -89,7 +94,133 @@ bool Compile(UBlueprint* BP){
     FKismetEditorUtilities::CompileBlueprint(BP,EBlueprintCompileOptions::SkipGarbageCollection);
     return Good && BP->Status!=BS_Error && BP->GeneratedClass;
 }
-bool MakePose(UAnimBlueprint* BP,UClass* Source){
+UEdGraphPin* ComponentPose(UEdGraphNode* Node,EEdGraphPinDirection D){
+    for(auto* P:Node->Pins)if(P->Direction==D && P->PinType.PinCategory==K::PC_Struct &&
+        P->PinType.PinSubCategoryObject==FComponentSpacePoseLink::StaticStruct())return P;
+    UE_LOG(LogTemp,Error,TEXT("SP_PHYS no component pose %s"),*Node->GetName());Good=false;
+    return nullptr;
+}
+
+UEdGraphPin* AddSecondary(UEdGraph* AG,UEdGraphPin* In,USkeletalMesh* Mesh){
+    const auto& Chains=SPSettings().Dynamics;
+    const FReferenceSkeleton& Ref=Mesh->GetRefSkeleton();
+    int X=0;
+    auto* ToComponent=New<UAnimGraphNode_LocalToComponentSpace>(AG,X,0,[](auto*){});
+    Link(In,Pose(ToComponent,EGPD_Input));
+    auto* Current=ComponentPose(ToComponent,EGPD_Output);
+    for(const FSPChain& C:Chains){
+        int Parent=Ref.FindBoneIndex(C.Parent);
+        if(Parent==INDEX_NONE)return nullptr;
+        for(const FName& Name:C.Bones){
+            int Found=Ref.FindBoneIndex(Name);
+            if(Found==INDEX_NONE || Ref.GetParentIndex(Found)!=Parent){
+                UE_LOG(LogTemp,Error,TEXT("SP_PHYS missing or incorrectly parented bone %s"),*Name.ToString());
+                return nullptr;
+            }
+            Parent=Found;
+        }
+          // Compute offsets from the imported UE ref pose, including FBX bone axes.
+          // These are native per-bone sphere limits, with no component or Chaos body.
+          TArray<FAnimPhysSphericalLimit> Limits;
+          for(const auto& Sphere:C.Spheres){
+              int32 Driver=Ref.FindBoneIndex(Sphere.Driver);
+              if(Driver==INDEX_NONE || Chains.ContainsByPredicate([&](const auto& D){return D.Bones.Contains(Sphere.Driver);}))return nullptr;
+              FTransform Rest=Ref.GetRefBonePose()[Driver];
+              while((Driver=Ref.GetParentIndex(Driver))!=INDEX_NONE)Rest*=Ref.GetRefBonePose()[Driver];
+              auto& L=Limits.AddDefaulted_GetRef();
+              L.LimitType=ESphericalLimitType::Outer;
+              L.DrivingBone.BoneName=Sphere.Driver;
+              L.SphereLocalOffset=Rest.InverseTransformPosition(Sphere.RestCenter);
+              L.LimitRadius=Sphere.Radius;
+              if(L.SphereLocalOffset.ContainsNaN())return nullptr;
+          }
+        // Evaluate parent to tip in component space. Each pivot follows its
+        // already evaluated parent; never solve the whole chain as one stiff island.
+        for(int I=0;I<C.Bones.Num();++I){
+        X+=380;
+        auto* Dyn=New<UAnimGraphNode_AnimDynamics>(AG,X,0,[&](auto* GraphNode){
+            FAnimNode_AnimDynamics& N=GraphNode->Node;
+            N.BoundBone.BoneName=C.Bones[I];
+            N.ChainEnd.BoneName=C.Bones[I];
+            N.bChain=false;
+            N.bUsePlanarLimit=false;
+            N.bUseSphericalLimits=!Limits.IsEmpty();
+            N.SphericalLimits=Limits;
+            N.bOverrideAngularDamping=N.bOverrideLinearDamping=true;
+            N.AngularDampingOverride=N.LinearDampingOverride=C.SolverDamping();
+            N.bAngularSpring=C.Stiffness>0.f;
+            N.AngularSpringConstant=C.Stiffness;
+            N.bEnableWind=C.Wind>0.f;N.WindScale=C.Wind;
+            N.GravityScale=C.Gravity;N.Alpha=C.Alpha;
+            N.ComponentLinearAccScale=FVector(0.45);
+            N.ComponentAppliedLinearAccClamp=FVector(1150.);
+            N.NumSolverIterationsPreUpdate=8;N.NumSolverIterationsPostUpdate=3;
+            N.PhysicsBodyDefinitions.Reset(1);
+            {
+                FAnimPhysBodyDefinition& Body=N.PhysicsBodyDefinitions.AddDefaulted_GetRef();
+                Body.BoundBone.BoneName=C.Bones[I];
+                if(!Limits.IsEmpty() && C.ContactRadius>0.f){
+                    Body.CollisionType=AnimPhysCollisionType::CustomSphere;
+                    Body.SphereCollisionRadius=C.ContactRadius;
+                }
+                // The exporter retains Blender's local +Y, reflected into UE's -Y.
+                // For an interior segment use the actual child location in local space.
+                FVector End(0.,-C.Lengths[I],0.);
+                if(I+1<C.Bones.Num()){
+                    const auto& Child=Ref.GetRefBonePose()[Ref.FindBoneIndex(C.Bones[I+1])];
+                    if(!Child.GetTranslation().IsNearlyZero())End=Child.GetTranslation();
+                }
+                Body.LocalJointOffset=End*0.36;
+                const double Width=FMath::Max(C.Radius*2.,End.Size()*0.7);
+                Body.BoxExtents=FVector(Width,End.Size(),Width);
+                auto& Limit=Body.ConstraintSetup;
+                Limit.bLinearFullyLocked=true;
+                Limit.AngularConstraintType=AnimPhysAngularConstraintType::Angular;
+                Limit.TwistAxis=AnimPhysTwistAxis::AxisY;
+                Limit.AngularLimitsMax=FVector(C.Angle,C.Angle*0.25f,C.Angle);
+                Limit.AngularLimitsMin=-Limit.AngularLimitsMax;
+                Limit.AngularTargetAxis=AnimPhysTwistAxis::AxisY;
+                Limit.AngularTarget=FVector(0.,1.,0.);
+            }
+        });
+        Link(Current,ComponentPose(Dyn,EGPD_Input));
+        Current=ComponentPose(Dyn,EGPD_Output);
+        // Keep authored pivots exact even during a hitch. Simulate orientation,
+        // restore parent-local translation, and limit the swing before it is
+        // passed to the next segment. All nodes are stock UE 5.4 types.
+        X+=280;
+        const FVector Rest=Ref.GetRefBonePose()[Ref.FindBoneIndex(C.Bones[I])].GetTranslation();
+        auto* Mount=New<UAnimGraphNode_ModifyBone>(AG,X,0,[&](auto* G){
+            G->Node.BoneToModify.BoneName=C.Bones[I];
+            G->Node.TranslationMode=BMM_Replace;
+            G->Node.TranslationSpace=BCS_ParentBoneSpace;
+            G->Node.Translation=Rest;
+        });
+        if(auto* Translation=Mount->FindPin(TEXT("Translation"),EGPD_Input)){
+            GetDefault<K>()->TrySetDefaultValue(*Translation,FString::Printf(TEXT("%.9f,%.9f,%.9f"),Rest.X,Rest.Y,Rest.Z));
+        }
+        Link(Current,ComponentPose(Mount,EGPD_Input));
+        Current=ComponentPose(Mount,EGPD_Output);
+        X+=280;
+        auto* Range=New<UAnimGraphNode_ApplyLimits>(AG,X,0,[&](auto* G){
+            G->Node.AngularRangeLimits.Reset();
+            auto& Limit=G->Node.AngularRangeLimits.AddDefaulted_GetRef();
+            Limit.Bone.BoneName=C.Bones[I];
+            Limit.LimitMax=FVector(C.Angle,C.Angle*0.25f,C.Angle);
+            Limit.LimitMin=-Limit.LimitMax;
+            G->Node.AngularOffsets.SetNumZeroed(1);
+        });
+        Link(Current,ComponentPose(Range,EGPD_Input));
+        Current=ComponentPose(Range,EGPD_Output);
+        }
+        UE_LOG(LogTemp,Display,TEXT("SP_PHYS inserted %s under %s segments=%d"),*C.Bones[0].ToString(),*C.Parent.ToString(),C.Bones.Num());
+    }
+    auto* ToLocal=New<UAnimGraphNode_ComponentToLocalSpace>(AG,X+380,0,[](auto*){});
+    Link(Current,ComponentPose(ToLocal,EGPD_Input));
+    return Pose(ToLocal,EGPD_Output);
+}
+
+bool MakePose(UAnimBlueprint* BP,UClass* Source,USkeletalMesh* Mesh=nullptr){
     UEdGraph* AG=nullptr;
     UAnimGraphNode_Root* Root=nullptr;
     for(UEdGraph* G:BP->FunctionGraphs){
@@ -112,6 +243,9 @@ bool MakePose(UAnimBlueprint* BP,UClass* Source){
         });
         Link(Out,Pose(Linked,EGPD_Input));
         Out=Pose(Linked,EGPD_Output);
+    }
+    if(Mesh && !SPSettings().Dynamics.IsEmpty()){
+        Out=AddSecondary(AG,Out,Mesh);if(!Out)return false;
     }
     Link(Out,Pose(Root,EGPD_Input));
     if(!Good||!Compile(BP))return false;
@@ -138,6 +272,7 @@ UEdGraphPin* Valid(UEdGraph* G,UEdGraphPin* Val,int X,int Y){
     return Return(N);
 }
 bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
+    const bool Silent=SPSettings().Controls.IsEmpty();
     const FName Member(TEXT("SPView"));
     FEdGraphPinType Var;
     Var.PinCategory=K::PC_Object;
@@ -148,19 +283,21 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
     const FName Checked(TEXT("SPFramesToLookup"));
     FEdGraphPinType Count;Count.PinCategory=K::PC_Int;
     if(!FBlueprintEditorUtils::AddMemberVariable(BP,Checked,Count))return false;
-    const auto& LocalRoute=SPSettings().Routes[SPSettings().Local];
-    for(const auto& Rule:LocalRoute.Visibility){
-        const bool Hidden=Rule.Value.ContainsByPredicate([](const auto& Test){return Test.Value>0;});
-        if(!FBlueprintEditorUtils::AddMemberVariable(BP,SPMask(Rule.Key),Flag,Hidden?TEXT("true"):TEXT("false")))return false;
-    }
-    for(auto Prop:{FName(TEXT("TargetMesh")),SPPeer(SPSettings().Local)}){
-        auto* Field=FindFProperty<FObjectPropertyBase>(WidgetClass,Prop);
-        if(!Field||Field->PropertyClass!=USkeletalMeshComponent::StaticClass())return false;
+    if(!Silent){
+        const auto& LocalRoute=SPSettings().Routes[SPSettings().Local];
+        for(const auto& Rule:LocalRoute.Visibility){
+            const bool Hidden=Rule.Value.ContainsByPredicate([](const auto& Test){return Test.Value>0;});
+            if(!FBlueprintEditorUtils::AddMemberVariable(BP,SPMask(Rule.Key),Flag,Hidden?TEXT("true"):TEXT("false")))return false;
+        }
+        for(auto Prop:{FName(TEXT("TargetMesh")),SPPeer(SPSettings().Local)}){
+            auto* Field=FindFProperty<FObjectPropertyBase>(WidgetClass,Prop);
+            if(!Field||Field->PropertyClass!=USkeletalMeshComponent::StaticClass())return false;
+        }
     }
     const FName Requested(TEXT("bSPPanelRequested"));
     if(!FBlueprintEditorUtils::AddMemberVariable(BP,Requested,Flag))return false;
     const FName Accepted(TEXT("bSPPeerAccepted"));
-    if(!FBlueprintEditorUtils::AddMemberVariable(BP,Accepted,Flag))return false;
+    if(!Silent && !FBlueprintEditorUtils::AddMemberVariable(BP,Accepted,Flag))return false;
     if(!FBlueprintEditorUtils::AddMemberVariable(BP,Member,Var))return false;
     if(!Compile(BP))return false;
     UEdGraph* G=FBlueprintEditorUtils::FindEventGraph(BP);
@@ -179,13 +316,16 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
     auto* Visible=Fn(G,USceneComponent::StaticClass(),TEXT("IsVisible"),-680,240);
     Link(Return(Mesh),Pin(Visible,K::PN_Self));
     auto* IfVisible=Gate(G,HasMesh->GetThenPin(),Return(Visible),-410,0);
-    auto* Index=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("GetMaterialIndex"),-430,380);
-    Link(Return(Mesh),Pin(Index,K::PN_Self));
-    S->TrySetDefaultValue(*Pin(Index,TEXT("MaterialSlotName")),SPSettings().LocalFirst().FirstSlot);
-    auto* Match=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_IntInt"),-150,230);
-    Link(Return(Index),Pin(Match,TEXT("A")));
-    S->TrySetDefaultValue(*Pin(Match,TEXT("B")),FString::FromInt(SPSettings().LocalFirst().Slots[0]));
-    auto* CorrectSlot=Gate(G,IfVisible->GetThenPin(),Return(Match),80,0);
+    auto* CorrectSlot=IfVisible;
+    if(!Silent){
+        auto* Index=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("GetMaterialIndex"),-430,380);
+        Link(Return(Mesh),Pin(Index,K::PN_Self));
+        S->TrySetDefaultValue(*Pin(Index,TEXT("MaterialSlotName")),SPSettings().LocalFirst().FirstSlot);
+        auto* Match=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_IntInt"),-150,230);
+        Link(Return(Index),Pin(Match,TEXT("A")));
+        S->TrySetDefaultValue(*Pin(Match,TEXT("B")),FString::FromInt(SPSettings().LocalFirst().Slots[0]));
+        CorrectSlot=Gate(G,IfVisible->GetThenPin(),Return(Match),80,0);
+    }
     // Each visible instance runs its own post process. Keep only one panel per mesh
     // in this world. Unbound hosts retry at low frequency even without key input.
     auto* Work=New<UK2Node_ExecutionSequence>(G,310,0,[](auto*){});
@@ -198,8 +338,10 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
     Link(Ready->GetElsePin(),Exec(Clear));
     auto* PC=Fn(G,UGameplayStatics::StaticClass(),TEXT("GetPlayerController"),-40,620);
     auto* HasPlayer=Gate(G,Existing->GetElsePin(),Valid(G,Return(PC),210,350),420,0);
-    auto* Forget=S->SpawnVariableSetNode(FVector2D(1390,-150),G,Accepted,nullptr);
-    Link(Then(Clear),Exec(Forget));Link(Then(Forget),HasPlayer->GetExecPin());
+    if(!Silent){
+        auto* Forget=S->SpawnVariableSetNode(FVector2D(1390,-150),G,Accepted,nullptr);
+        Link(Then(Clear),Exec(Forget));Link(Then(Forget),HasPlayer->GetExecPin());
+    }else Link(Then(Clear),HasPlayer->GetExecPin());
     auto* Local=Fn(G,AController::StaticClass(),TEXT("IsLocalPlayerController"),420,700);
     Link(Return(PC),Pin(Local,K::PN_Self));
     auto* HasLocal=Gate(G,HasPlayer->GetThenPin(),Return(Local),680,0);
@@ -213,13 +355,13 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
         auto* N=Fn(G,UKismetMathLibrary::StaticClass(),Op,X,Y);
         Link(A,Pin(N,TEXT("A")));Link(B,Pin(N,TEXT("B")));return Return(N);
     };
-    UEdGraphPin* Any=Down(*SPSettings().PanelKey,320);
+    UEdGraphPin* Any=Silent?nullptr:Down(*SPSettings().PanelKey,320);
     int32 Row=0;
     for(const auto& Item:SPSettings().Controls){Any=Binary(TEXT("BooleanOR"),Any,Down(*Item.Key,600+Row*180),985+Row*210,420);++Row;}
     auto* Tried=S->SpawnVariableGetNode(FVector2D(780,210),G,Checked,nullptr);
     auto* First=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("LessEqual_IntInt"),970,210);
     Link(Pin(Tried,Checked,EGPD_Output),Pin(First,TEXT("A")));
-    auto* Request=Gate(G,HasLocal->GetThenPin(),Binary(TEXT("BooleanOR"),Any,Return(First),1170,210),1390,0);
+    auto* Request=Gate(G,HasLocal->GetThenPin(),Silent?Return(First):Binary(TEXT("BooleanOR"),Any,Return(First),1170,210),1390,0);
     auto* Mark=S->SpawnVariableSetNode(FVector2D(1580,0),G,Checked,nullptr);
     Link(Request->GetThenPin(),Exec(Mark));S->TrySetDefaultValue(*Pin(Mark,Checked),TEXT("12"));
     auto* Dec=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Subtract_IntInt"),1350,470);
@@ -230,7 +372,7 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
     // Completion only wakes the next update. That update rechecks the mesh,
     // player and world instead of retaining a component across the async load.
     auto* Path=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftClassPath"),1250,-800);
-    S->TrySetDefaultValue(*Pin(Path,TEXT("PathString")),SPSettings().Widget+TEXT(".WBP_Cloak_C"));
+    S->TrySetDefaultValue(*Pin(Path,TEXT("PathString")),SPSettings().Widget+TEXT(".")+FPackageName::GetShortName(SPSettings().Widget)+TEXT("_C"));
     auto* Soft=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassPathToSoftClassRef"),1450,-800);
     Link(Return(Path),Pin(Soft,TEXT("SoftClassPath")));
     auto* Resolve=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToClass"),1640,-800);
@@ -266,10 +408,12 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
     };
     // Several copies of one route can appear in one frame. Each keeps
     // reporting until the widget has actually applied its current selection.
-    auto* AcceptedState=S->SpawnVariableGetNode(FVector2D(2480,-340),G,Accepted,nullptr);
-    auto* Pending=Gate(G,Then(Reuse),Pin(AcceptedState,Accepted,EGPD_Output),2650,-180);
-    Link(Ready->GetThenPin(),Exec(Pending));
-    SendMesh(Pending->GetElsePin(),Current,SPPeer(SPSettings().Local),2890,-180);
+    if(!Silent){
+        auto* AcceptedState=S->SpawnVariableGetNode(FVector2D(2480,-340),G,Accepted,nullptr);
+        auto* Pending=Gate(G,Then(Reuse),Pin(AcceptedState,Accepted,EGPD_Output),2650,-180);
+        Link(Ready->GetThenPin(),Exec(Pending));
+        SendMesh(Pending->GetElsePin(),Current,SPPeer(SPSettings().Local),2890,-180);
+    }
     // Menu and scene-capture meshes can tick without updating LastRenderTime.
     // Bootstrap silently. The widget still requires a live peer for input.
     auto* Owner=Fn(G,UActorComponent::StaticClass(),TEXT("GetOwner"),2150,360);
@@ -280,42 +424,44 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
     });
     Link(Return(Owner),Pin(OwnerHidden,K::PN_Self));
     auto* Start=Gate(G,HasOwner->GetThenPin(),Pin(OwnerHidden,TEXT("bHidden"),EGPD_Output),2850,120)->GetElsePin();
-    // Section defaults are available before UI initialization or if it fails.
-    // The panel sends only the resolved per-section flags to this mesh host.
-    auto* Apply=New<UK2Node_ExecutionSequence>(G,1140,920,[](auto*){});
-    Link(Work->GetThenPinGivenIndex(1),Exec(Apply));
-    int OutIndex=0;
-    auto Branch=[&](){if(OutIndex>=2)Apply->AddInputPin();return Apply->GetThenPinGivenIndex(OutIndex++);};
-    for(const auto& Pair:SPSettings().Mirrors){
-        int Y=1450+OutIndex*310;
-        auto ReadMat=[&](int Id,int DX){
-            auto* N=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("GetMaterial"),DX,Y);
-            Link(Return(Mesh),Pin(N,K::PN_Self));S->TrySetDefaultValue(*Pin(N,TEXT("ElementIndex")),FString::FromInt(Id));return Return(N);
-        };
-        auto* Parent=ReadMat(Pair.Value,800);auto* Extra=ReadMat(Pair.Key,1000);
-        auto* Changed=Binary(TEXT("NotEqual_ObjectObject"),Parent,Extra,1250,Y);
-        auto* Different=Gate(G,Branch(),Binary(TEXT("BooleanAND"),Valid(G,Parent,1100,Y+130),Changed,1450,Y),1670,Y);
-        auto* Assign=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("SetMaterial"),1920,Y);
-        Link(Different->GetThenPin(),Exec(Assign));Link(Return(Mesh),Pin(Assign,K::PN_Self));
-        Link(Parent,Pin(Assign,TEXT("Material")));S->TrySetDefaultValue(*Pin(Assign,TEXT("ElementIndex")),FString::FromInt(Pair.Key));
-    }
-    for(const auto& Rule:SPSettings().Routes[SPSettings().Local].Visibility){
-        const int32 Slot=Rule.Key;
-        int Y=1450+OutIndex*310;
-        auto* ReadMask=S->SpawnVariableGetNode(FVector2D(800,Y+100),G,SPMask(Slot),nullptr);
-        auto* Hidden=Pin(ReadMask,SPMask(Slot),EGPD_Output);
-        auto* Wanted=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Not_PreBool"),1140,Y+100);Link(Hidden,Pin(Wanted,TEXT("A")));
-        auto* Read=Fn(G,USkinnedMeshComponent::StaticClass(),TEXT("IsMaterialSectionShown"),1250,Y);
-        Link(Branch(),Exec(Read));Link(Return(Mesh),Pin(Read,K::PN_Self));
-        S->TrySetDefaultValue(*Pin(Read,TEXT("MaterialID")),FString::FromInt(Slot));
-        auto* Need=Gate(G,Then(Read),Binary(TEXT("EqualEqual_BoolBool"),Return(Read),Hidden,1500,Y+120),1700,Y);
-        auto* Chain=Need->GetThenPin();
-        for(int L=0;L<SPSettings().LODs;++L){
-            auto* Show=Fn(G,USkinnedMeshComponent::StaticClass(),TEXT("ShowMaterialSection"),1920+L*250,Y);
-            Link(Chain,Exec(Show));Link(Return(Mesh),Pin(Show,K::PN_Self));Link(Return(Wanted),Pin(Show,TEXT("bShow")));
-            S->TrySetDefaultValue(*Pin(Show,TEXT("MaterialID")),FString::FromInt(Slot));
-            S->TrySetDefaultValue(*Pin(Show,TEXT("SectionIndex")),FString::FromInt(Slot));
-            S->TrySetDefaultValue(*Pin(Show,TEXT("LODIndex")),FString::FromInt(L));Chain=Then(Show);
+    if(!Silent){
+        // Section defaults are available before UI initialization or if it fails.
+        // The panel sends only the resolved per-section flags to this mesh host.
+        auto* Apply=New<UK2Node_ExecutionSequence>(G,1140,920,[](auto*){});
+        Link(Work->GetThenPinGivenIndex(1),Exec(Apply));
+        int OutIndex=0;
+        auto Branch=[&](){if(OutIndex>=2)Apply->AddInputPin();return Apply->GetThenPinGivenIndex(OutIndex++);};
+        for(const auto& Pair:SPSettings().Mirrors){
+            int Y=1450+OutIndex*310;
+            auto ReadMat=[&](int Id,int DX){
+                auto* N=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("GetMaterial"),DX,Y);
+                Link(Return(Mesh),Pin(N,K::PN_Self));S->TrySetDefaultValue(*Pin(N,TEXT("ElementIndex")),FString::FromInt(Id));return Return(N);
+            };
+            auto* Parent=ReadMat(Pair.Value,800);auto* Extra=ReadMat(Pair.Key,1000);
+            auto* Changed=Binary(TEXT("NotEqual_ObjectObject"),Parent,Extra,1250,Y);
+            auto* Different=Gate(G,Branch(),Binary(TEXT("BooleanAND"),Valid(G,Parent,1100,Y+130),Changed,1450,Y),1670,Y);
+            auto* Assign=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("SetMaterial"),1920,Y);
+            Link(Different->GetThenPin(),Exec(Assign));Link(Return(Mesh),Pin(Assign,K::PN_Self));
+            Link(Parent,Pin(Assign,TEXT("Material")));S->TrySetDefaultValue(*Pin(Assign,TEXT("ElementIndex")),FString::FromInt(Pair.Key));
+        }
+        for(const auto& Rule:SPSettings().Routes[SPSettings().Local].Visibility){
+            const int32 Slot=Rule.Key;
+            int Y=1450+OutIndex*310;
+            auto* ReadMask=S->SpawnVariableGetNode(FVector2D(800,Y+100),G,SPMask(Slot),nullptr);
+            auto* Hidden=Pin(ReadMask,SPMask(Slot),EGPD_Output);
+            auto* Wanted=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Not_PreBool"),1140,Y+100);Link(Hidden,Pin(Wanted,TEXT("A")));
+            auto* Read=Fn(G,USkinnedMeshComponent::StaticClass(),TEXT("IsMaterialSectionShown"),1250,Y);
+            Link(Branch(),Exec(Read));Link(Return(Mesh),Pin(Read,K::PN_Self));
+            S->TrySetDefaultValue(*Pin(Read,TEXT("MaterialID")),FString::FromInt(Slot));
+            auto* Need=Gate(G,Then(Read),Binary(TEXT("EqualEqual_BoolBool"),Return(Read),Hidden,1500,Y+120),1700,Y);
+            auto* Chain=Need->GetThenPin();
+            for(int L=0;L<SPSettings().LODs;++L){
+                auto* Show=Fn(G,USkinnedMeshComponent::StaticClass(),TEXT("ShowMaterialSection"),1920+L*250,Y);
+                Link(Chain,Exec(Show));Link(Return(Mesh),Pin(Show,K::PN_Self));Link(Return(Wanted),Pin(Show,TEXT("bShow")));
+                S->TrySetDefaultValue(*Pin(Show,TEXT("MaterialID")),FString::FromInt(Slot));
+                S->TrySetDefaultValue(*Pin(Show,TEXT("SectionIndex")),FString::FromInt(Slot));
+                S->TrySetDefaultValue(*Pin(Show,TEXT("LODIndex")),FString::FromInt(L));Chain=Then(Show);
+            }
         }
     }
     auto* Create=Fn(G,UWidgetBlueprintLibrary::StaticClass(),TEXT("Create"),735,0);
@@ -323,12 +469,12 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass){
     Link(Start,Exec(Create));Link(Return(PC),Pin(Create,TEXT("OwningPlayer")));
     auto* Created=Gate(G,Then(Create),Valid(G,Return(Create),1090,280),1250,0);
     auto* Store=S->SpawnVariableSetNode(FVector2D(1510,0),G,Member,nullptr);
-    Link(SendMesh(Created->GetThenPin(),Return(Create),TEXT("TargetMesh"),1300,0),Exec(Store));
+    Link(Silent?Created->GetThenPin():SendMesh(Created->GetThenPin(),Return(Create),TEXT("TargetMesh"),1300,0),Exec(Store));
     Link(Return(Create),Pin(Store,Member));
     auto* Add=Fn(G,UUserWidget::StaticClass(),TEXT("AddToViewport"),1790,0);
     Link(Then(Store),Exec(Add));
     Link(Return(Create),Pin(Add,K::PN_Self));
-    S->TrySetDefaultValue(*Pin(Add,TEXT("ZOrder")),TEXT("1750"));
+    S->TrySetDefaultValue(*Pin(Add,TEXT("ZOrder")),Silent?TEXT("-1"):TEXT("1750"));
     if(!Good||!Compile(BP))return false;
     return BP->GeneratedClass->IsFunctionImplementedInScript(TEXT("BlueprintUpdateAnimation"));
 }
@@ -368,8 +514,14 @@ int32 USPPanelCommandlet::Main(const FString& Params)
         return 0;
     }
     if(Parent && (!MakePose(Parent,nullptr)||!Save(Parent)))return 4;
-    UClass* WBP=Config.ReuseWidget?LoadClass<UUserWidget>(nullptr,*(Config.Widget+TEXT(".WBP_Cloak_C"))):SPBuildPanel();
-    if(!WBP||(!Config.ReuseWidget&&!SPBuildDisk(WBP)))return 5;
+    UClass* WBP=nullptr;
+    if(Config.Controls.IsEmpty() && !Config.Dynamics.IsEmpty()){
+        WBP=SPBuildPanel();
+        if(!WBP)return 5;
+    }else if(!Config.Controls.IsEmpty()){
+        WBP=Config.ReuseWidget?LoadClass<UUserWidget>(nullptr,*(Config.Widget+TEXT(".WBP_Cloak_C"))):SPBuildPanel();
+        if(!WBP||(!Config.ReuseWidget&&!SPBuildDisk(WBP)))return 5;
+    }
     auto* Fac=NewObject<UAnimBlueprintFactory>();
     Fac->TargetSkeleton=Mesh->GetSkeleton();Fac->ParentClass=UAnimInstance::StaticClass();
     UFactory* Factory=Fac;
@@ -379,10 +531,10 @@ int32 USPPanelCommandlet::Main(const FString& Params)
     // UE supplies the input pose to the post-process instance. Without a
     // source post-process graph, link that input directly to the root.
     UClass* Source=Parent?Parent->GeneratedClass.Get():nullptr;
-    if(!MakePose(Host,Source)||!MakeBootstrap(Host,WBP)||!Save(Host))return 7;
+    if(!MakePose(Host,Source,Mesh)||(WBP&&!MakeBootstrap(Host,WBP))||!Save(Host))return 7;
     Mesh->SetPostProcessAnimBlueprint(Host->GeneratedClass.Get());
     Mesh->PostEditChange();
     if(!Save(Mesh))return 8;
-    UE_LOG(LogTemp,Display,TEXT("SP_PANEL HOST SAVED %s / %s"),*Host->GeneratedClass->GetPathName(),*WBP->GetPathName());
+    UE_LOG(LogTemp,Display,TEXT("SP_PANEL HOST SAVED %s / %s"),*Host->GeneratedClass->GetPathName(),*GetPathNameSafe(WBP));
     return 0;
 }

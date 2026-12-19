@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import bpy,os,json,subprocess,re,hashlib
+import bpy,os,json,subprocess,re,hashlib,shutil
 from pathlib import Path
 from datetime import datetime
-from .delivery import job_control_groups,include_colors,require,validate_source,profile,texture_changes,valid_pkg,rig_signature
+from .delivery import extra_textures,job_control_groups,include_colors,require,validate_source,profile,texture_changes,valid_pkg,rig_signature,texture_only_plan,digest
 from .graph import compile_slots
 from .skin_weights import plan_weights,check_armature
 
@@ -29,8 +29,10 @@ def default_python():
 def prepare(obj,mode):
     rig=check_armature(obj)
     meta=validate_source(obj);layout=meta['layout'];refs=profile(meta);mesh=obj.data
-    require(rig and len(rig.data.bones)==meta['bone_count'] and len(rig.data.bones)>0,'原始骨架或绑定缺失')
-    if meta.get('rest_rig'):require(rig_signature(rig)==meta['rest_rig'],'骨名、父子关系或静置姿势发生变化，请恢复导入时的骨架')
+    from .physics import describe
+    extra,unused=describe(obj,meta)
+    chains=extra.get('physics_chains',[])
+    count=meta['bone_count']+sum(len(c['bones']) for c in chains)
     require(not meta.get('morph_count'),meta['name']+' 含原生形态键，当前导出会丢失表情，请先将该网格移出本批次')
     require(len(mesh.uv_layers)==meta['uv_count'] and meta['uv_count']>0,'UV 层数变化')
     require(len(mesh.color_attributes)==meta['color_count']==1,'当前打包配置要求保留一层原始顶点色')
@@ -46,7 +48,15 @@ def prepare(obj,mode):
     ns='/Game/SPForge/'+layout['character']+'/M'+hashlib.sha256(meta['package'].encode()).hexdigest()[:12]
     skipped=[];notices=[]
     textures=texture_changes(meta,mode,skipped,controls,notices=notices)
-    return dict(**layout,**refs,object=meta['name'],mesh_object=obj.name,source_sha256=meta['sha256'],bone_count=meta['bone_count'],uv_count=meta['uv_count'],
+    if unused:notices.append('本部件未刷有效权重，跳过骨链 '+'、'.join(unused))
+    for c in chains:
+        notices.append(('物理骨 ' if c['enabled'] else '静态骨 ')+c['parent']+' → '+c.get('source_bones',c['bones'])[0]+f"  共 {len(c['bones'])} 段")
+        if 'damping_exponent' in c:
+            notices.append(f"长链防抖 · {c['bones'][0]} · {len(c['bones'])} 节 · 阻尼 {c['damping']:.3f}")
+        if c.get('spheres'):
+            n=len(c['spheres'])
+            notices.append(f"简化碰撞 · {n} 个球 × {len(c['bones'])} 节 · {n*len(c['bones'])} 对")
+    return dict(**layout,**refs,**extra,object=meta['name'],mesh_object=obj.name,source_sha256=meta['sha256'],bone_count=count,uv_count=meta['uv_count'],
                 weight_preview=weight_preview,notices=notices,
                 sidecar_source=meta.get('source',''),sidecar_sha256=meta.get('sidecar_sha256',''),
                 slots=slots,original_slots=len(meta['slots']),controls=controls,panel_key=key,namespace=ns,textures=textures,skipped=skipped)
@@ -57,6 +67,21 @@ def selected(ctx):
     if ctx.scene.sp_batch:targets.extend(x for x in ctx.selected_objects if x!=obj and x.type=='MESH' and 'sp_origin' in x)
     return targets
 
+def missing_hair_colors(ctx):
+    # Do not silently add a mesh: the user may intentionally export only Body.
+    obj=ctx.active_object
+    if not obj or obj.type!='MESH' or 'sp_origin' not in obj:return False
+    tree=obj.get('sp_tree')
+    if not tree:return False
+    selected_scopes={o.get('sp_id') for o in selected(ctx)}
+    return any(n.bl_idname=='SPForgeInstance' and n.get('scope') not in selected_scopes
+               and n.colors and re.search(r'(?:^|_)Hair[0-9]*$',n.get('mesh',''),re.I)
+               for n in tree.nodes)
+
+
+HAIR_NOTICE='头发已配色但未选入，本次面板不含发色切换'
+
+
 def share_panels(plans):
     """Pool only equivalent controls on compatible variants, without changing any Blender data."""
     groups={}
@@ -65,7 +90,7 @@ def share_panels(plans):
         original=p['original_slots']
         layout=tuple((s['slot'] if i<original else '',s['material']) for i,s in enumerate(p['slots']))
         keys=tuple(json.dumps({k:v for k,v in c.items() if k!='node'},sort_keys=True) for c in p['controls'])
-        signature=(re.sub(r'_State[0-9]+_', '_',p['package']),p['skeleton'],p['post'],p['bone_count'],len(p['screens']),original,layout,p['panel_key'],keys)
+        signature=(re.sub(r'_State[0-9]+_', '_',p['package']),p['skeleton'],p['post'],p['bone_count'],len(p['screens']),original,layout,p['panel_key'],keys,json.dumps(p.get('physics_chains',[]),sort_keys=True))
         groups.setdefault(signature,[]).append(p)
     if not groups:return
     # Stable order regardless of active object. Each mesh family owns its own
@@ -96,12 +121,12 @@ def share_panels(plans):
 
 def make_job(ctx):
     scene=ctx.scene;targets=selected(ctx);plans=[]
-    require(len({o.get('sp_id') for o in targets})==len(targets),'选中了同一网格的多个副本')
+    require(len({o.get('sp_id') for o in targets})==len(targets),'同一网格选中了多个分离件或副本，请先以原网格为活动对象 Ctrl+J 合并分离件，或取消选择重复副本')
     for obj in targets:
         try:plans.append(prepare(obj,scene.sp_textures))
         except ValueError as exc:raise ValueError(obj.name+' · '+str(exc)) from exc
     require(len({p['root'] for p in plans})==1,'一次只能导出同一个角色目录的网格')
-    require(len({p['package'].casefold() for p in plans})==len(plans),'选中了同一网格的多个副本')
+    require(len({p['package'].casefold() for p in plans})==len(plans),'同一网格选中了多个分离件或副本，请先以原网格为活动对象 Ctrl+J 合并分离件，或取消选择重复副本')
     if scene.sp_variants!='OFF':
         from .variants import expand_variants
         expand_variants(plans,targets,scene.sp_variants)
@@ -111,7 +136,52 @@ def make_job(ctx):
     plans=[p for p,o in pairs];targets=[o for p,o in pairs]
     share_panels(plans)
     include_colors(plans)
-    name=scene.sp_build_name.strip() or 'SP_'+plans[0]['character']
+    return configure_job(scene,plans,targets)
+
+def background_settings(scene, plans):
+    owners=[p for p in plans if p['controls']]
+    if not scene.sp_panel_image or scene.sp_panel_opacity<=0 or not owners:
+        return None
+    path=Path(bpy.path.abspath(scene.sp_panel_image)).resolve()
+    require(path.is_file() and path.suffix.lower() in ('.png','.jpg','.jpeg'),'请选择有效的面板背景 PNG / JPG 或清空路径')
+    first=owners[0]
+    namespace=first.get('widget_namespace',first['namespace'])
+    file_hash=digest(path)
+    pkg=valid_pkg(namespace+'/T_SPPanel_'+file_hash[:16])
+    for p in owners:
+        require(p.get('widget_namespace',p['namespace'])==namespace,'同一批次的面板路径不一致')
+        p.update(panel_image=pkg,panel_opacity=scene.sp_panel_opacity)
+    return dict(package=pkg,source=str(path),source_hash=file_hash)
+
+
+def snapshot_background(art,folder):
+    # Stage an authored image with an ASCII package name outside the character
+    # asset tree. Never reuse or change an image loaded by the artist.
+    source=Path(art['source'])
+    require(digest(source)==art['source_hash'],'面板背景图片已变化，请重新导出')
+    output=folder/'panel_background.png'
+    image=bpy.data.images.load(str(source),check_existing=False)
+    try:
+        w,h=image.size
+        require(w>0 and h>0,'无法读取面板背景图片')
+        scale=min(1.,2048./max(w,h))
+        def aligned(n):return max(4,round(n*scale/4)*4)
+        dims=(aligned(w),aligned(h))
+        if source.suffix.lower()=='.png' and (w,h)==dims and not image.is_float:
+            shutil.copyfile(source,output)
+        else:
+            if (w,h)!=dims:image.scale(*dims)
+            image.file_format='PNG'
+            image.save(filepath=str(output),save_copy=True)
+        require(output.is_file() and output.stat().st_size>0,'面板背景快照失败')
+        require(digest(source)==art['source_hash'],'制作快照期间背景图已变化，请重试')
+        art.update(sha256=digest(output),size=list(dims),input_size=[w,h])
+    finally:
+        bpy.data.images.remove(image)
+
+
+def configure_job(scene,plans,targets,standalone=None):
+    name=scene.sp_build_name.strip() or 'SP_'+(standalone or plans[0])['character']
     require(re.fullmatch('[A-Za-z0-9_]{1,48}',name),'包名请用英文、数字或下划线，最多 48 字符')
     engine=Path(bpy.path.abspath(scene.sp_engine));python=Path(bpy.path.abspath(scene.sp_python))
     require((engine/'Engine/Binaries/Win64/UnrealEditor-Cmd.exe').is_file() and python.is_file(),'请在构建设置核对 UE 5.4 和 Python 3.14 路径')
@@ -119,15 +189,50 @@ def make_job(ctx):
     from .pipeline.editor_build import check_engine
     check_engine(engine)
     job=dict(plans=plans,engine=str(engine),blender=bpy.app.binary_path,name=name+'_99_P',verify_panel=scene.sp_check,keep_fbx=scene.sp_keep)
+    if any(p.get('hair_profile') for p in plans) and any(not p.get('hair_profile') for p in plans):
+        mode=scene.sp_hair_package
+        if mode=='AUTO':
+            mode='SEPARATE' if plans[0]['character'].casefold()=='ashley' else 'ORIGINAL'
+        job['hair_mode']=mode
+        # A body that owns the widget can discover hair for color changes.
+        # Preserve the native Hair01 post-process and independent hair exports.
+        drivers=[x for x in plans if x.get('controls') and not x.get('reuse_widget')
+                 and not x.get('hair_profile') and re.search(r'_Body[0-9]*$',x['object'],re.I)]
+        if (mode=='SEPARATE' or plans[0]['character'].casefold()=='ashley') and len(drivers)==1:
+            driver=drivers[0]
+            for route in driver.get('routes',[]):
+                participants=[x for x in plans if x['package'] in route['peers']]
+                if not participants or not all(x.get('hair_profile') and not x.get('post')
+                      and x.get('reuse_widget') and x.get('widget_namespace')==driver['namespace']
+                      and x.get('controls') and all(c.get('kind')=='texture' for c in x['controls'])
+                      and not any(c['enabled'] for c in x.get('physics_chains',())) for x in participants):
+                    continue
+                route['passive_palette']=True
+                for x in participants:
+                    x['passive_palette']=True
+                    x.setdefault('notices',[]).append('头发换色由身体面板控制，沿用原头发动画设置')
+        if scene.sp_hair_package=='AUTO' and mode=='SEPARATE' and all(
+                not p.get('hair_profile') or
+                (not any(c['enabled'] for c in p.get('physics_chains',())) and
+                 (not p['controls'] or p.get('passive_palette'))) for p in plans):
+            job['auto_merge']=True
+    if any(p.get('passive_palette') for p in plans):
+        job['aux_textures']=sorted(extra_textures(plans))
+    art=background_settings(scene,plans)
+    if art:job['panel_art']=art
+    if standalone:
+        job.update(name=name+'_Tex_99_P',texture_only=standalone,verify_panel=False,keep_fbx=False)
     return job,targets,python
 
-def run_build(ctx,root):
+def run_build(ctx,root,*,standalone=None):
     global JOB,LATEST
     require(not JOB or JOB.poll() is not None,'上一次构建还在运行中')
-    job,targets,python=make_job(ctx);root=root.resolve()
-    require(not root.is_relative_to(Path(job['plans'][0]['root'])),'构建目录请选择角色源目录之外的文件夹')
+    job,targets,python=configure_job(ctx.scene,[],[],standalone) if standalone else make_job(ctx)
+    root=root.resolve()
+    require(not root.is_relative_to(Path((standalone or job['plans'][0])['root'])),'构建目录请选择角色源目录之外的文件夹')
     require('paks' not in (s.lower() for s in root.parts),'不能直接构建到游戏 Paks 目录')
     folder=root/(job['name']+'_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'));folder.mkdir(parents=True,exist_ok=False);LATEST=folder
+    if job.get('panel_art'):snapshot_background(job['panel_art'],folder)
     (folder/'build.json').write_text(json.dumps(job,indent=2,ensure_ascii=False),encoding='utf8')
     (folder/'status.txt').write_text('准备快照',encoding='utf8')
     for i,obj in enumerate(targets):
@@ -154,20 +259,60 @@ class SPBuild(bpy.types.Operator):
             path=ctx.scene.sp_output
             root=Path(bpy.path.abspath(path)) if path else (Path(bpy.data.filepath).parent if bpy.data.filepath else Path.home()/'Documents')/'SP_Builds'
             if not path and ctx.active_object and ctx.active_object.get('sp_root') and root.is_relative_to(Path(ctx.active_object['sp_root'])):root=Path.home()/'Documents/SP_Builds'
-            _,folder=run_build(ctx,root);self.report({'INFO'},'已提交后台构建 '+folder.name);return {'FINISHED'}
+            missing=missing_hair_colors(ctx)
+            _,folder=run_build(ctx,root)
+            if missing:self.report({'WARNING'},HAIR_NOTICE+' · 已提交构建')
+            else:self.report({'INFO'},'已提交后台构建 '+folder.name)
+            return {'FINISHED'}
+        except Exception as e:self.report({'ERROR'},str(e)[:240]);return {'CANCELLED'}
+
+class SPTexturePack(bpy.types.Operator):
+    bl_idname='spforge.pack_textures';bl_label='仅打包所选 PNG'
+    bl_description='在同一个角色的 Textures 文件夹里多选 PNG。保留原路径，禁用纹理流送，不需要导入网格。请勿和覆盖同名贴图的模组叠装'
+    directory:bpy.props.StringProperty(subtype='DIR_PATH')
+    files:bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement,options={'SKIP_SAVE','HIDDEN'})
+    filter_glob:bpy.props.StringProperty(default='*.png',options={'HIDDEN'})
+    @classmethod
+    def poll(cls,ctx):return not JOB or JOB.poll() is not None
+    def invoke(self,ctx,event):
+        if ctx.scene.sp_folder:
+            root=Path(bpy.path.abspath(ctx.scene.sp_folder))
+            folder=root/'Default/Role/Textures'
+            self.directory=str(folder if folder.is_dir() else root)+os.sep
+        ctx.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+    def execute(self,ctx):
+        try:
+            images=texture_only_plan([Path(self.directory)/f.name for f in self.files if f.name])
+            setting=ctx.scene.sp_output
+            root=Path(bpy.path.abspath(setting)) if setting else Path.home()/'Documents/SP_Builds'
+            _,folder=run_build(ctx,root,standalone=images)
+            self.report({'INFO'},f"仅贴图构建已提交，共 {len(images['textures'])} 张  "+folder.name)
+            return {'FINISHED'}
         except Exception as e:self.report({'ERROR'},str(e)[:240]);return {'CANCELLED'}
 
 class SPCheck(bpy.types.Operator):
     bl_idname='spforge.check';bl_label='导出检查'
     def execute(self,ctx):
         try:
-            job,_,_=make_job(ctx);plans=job['plans']
+            job,_,_=make_job(ctx);plans=job['plans'];missing=missing_hair_colors(ctx)
             def draw(menu,context):
                 ui=menu.layout;ui.label(text=plans[0]['root'],icon='FILE_FOLDER')
                 ui.label(text=f"本次共 {len(plans)} 个网格  ·  去重后 {sum(len(p['textures']) for p in plans)} 张贴图")
+                if missing:ui.label(text=HAIR_NOTICE,icon='ERROR')
+                if job.get('panel_art'):
+                    ui.label(text='面板背景  '+Path(job['panel_art']['source']).name,icon='IMAGE_DATA')
+                if 'hair_mode' in job:
+                    mode=job['hair_mode']
+                    extra=job.get('aux_textures',[])
+                    label=('身体、头发、附加贴图共 9 个文件，一起安装' if extra else '身体、头发共 6 个文件，一起安装') if mode=='SEPARATE' else '标准合包，一组三件套'
+                    if job.get('auto_merge'):label='优先合包，包头尾部填充不符时自动分包'
+                    if extra:ui.label(text=f'附加常驻贴图 {len(extra)} 张',icon='IMAGE_DATA')
+                    ui.label(text=label,icon='PACKAGE')
                 unique=job_control_groups(plans)
                 for key,rows in unique.items():
                     if len(rows)>1:ui.label(text=f"{key} · 共用按钮「{rows[0]['label']}」· {len(rows)} 个实例 · {len(rows[0]['images'])} 档（含原图）",icon='LINKED')
+                if unique:ui.label(text=f'切换面板  {len(unique)} 个按钮  {(len(unique)+9)//10} 页',icon='WINDOW')
                 for p in plans:
                     ui.label(text=p['object']+({'AUTO':'  ·  自动映射','SAME':'  ·  统一使用当前造型'}.get(p.get('variant',{}).get('mode'),'')),icon='MESH_DATA');ui.label(text=f"{len(p['slots'])} 槽  ·  {len(p['screens'])} 档  ·  {len({c['key'] for c in p['controls']})} 组切换")
                     if not p.get('variant'):
@@ -188,6 +333,7 @@ class SPCheck(bpy.types.Operator):
                     if p['textures']:ui.label(text='本批次共用贴图清单',icon='IMAGE_DATA')
                     for t in p['textures']:
                         fmt=t['pixel_format'][3:]+(' sRGB' if t['srgb'] else ' 线性')
+                        if t.get('never_stream'):fmt+='  ·  禁用纹理流送'
                         ui.label(text=fmt+'  ·  '+Path(t['relative']).name,icon='IMAGE_DATA')
                     for t in p['skipped']:ui.label(text='沿用游戏原图  ·  '+Path(t['relative']).name,icon='INFO')
             if not bpy.app.background:ctx.window_manager.popup_menu(draw,title='SP · 导出清单',icon='CHECKMARK')
@@ -196,6 +342,11 @@ class SPCheck(bpy.types.Operator):
 
 def draw_build(ui,ctx):
     scene=ctx.scene;box=ui.box();box.prop(scene,'sp_textures');box.prop(scene,'sp_variants');box.prop(scene,'sp_batch')
+    if scene.sp_batch:box.prop(scene,'sp_hair_package')
+    if missing_hair_colors(ctx):
+        warning=box.column(align=True);warning.alert=True
+        warning.label(text='头发未选入，发色开关将缺失',icon='ERROR')
+        warning.label(text='请同时选中身体和头发，并开启批量打包')
     box.operator('spforge.select_parts',icon='RESTRICT_SELECT_OFF')
     if scene.sp_textures=='ALL':box.label(text='完整打包会包含未选部件的贴图',icon='INFO')
     elif scene.sp_textures=='BOUND':box.label(text='按材质 JSON 收集，缺图沿用游戏原图',icon='INFO')
@@ -203,6 +354,9 @@ def draw_build(ui,ctx):
     if scene.sp_batch and ctx.active_object and ctx.active_object.get('sp_origin'):
         objs=selected(ctx);box.label(text=f'已选 {len(objs)} 个可编辑网格',icon='OUTLINER_OB_MESH')
         for obj in objs:box.label(text=obj.name,icon='CHECKMARK')
+    draw_status(box,scene)
+
+def draw_status(box,scene):
     folder=LATEST or (Path(scene.sp_last) if scene.sp_last else None)
     if folder and (folder/'status.txt').is_file():
         try:msg=(folder/'status.txt').read_text(encoding='utf8')

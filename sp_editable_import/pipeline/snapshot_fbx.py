@@ -55,6 +55,22 @@ def export():
     if 'weight_preview' in plan and weights_report['source']!=plan['weight_preview']:
         raise ValueError('快照与导出检查的权重统计不一致，请重新导出')
     rig.data.pose_position='REST'
+    omit=set(plan.get('skip_physics_bones',()))
+    if omit:
+        # A shared Blender armature can contain independent chains for hair,
+        # accessories and body. Drop unused chains only in this export copy.
+        bpy.context.view_layer.objects.active=rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            for name in omit:
+                bone=rig.data.edit_bones.get(name)
+                if bone:rig.data.edit_bones.remove(bone)
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+            bpy.context.view_layer.objects.active=obj
+        bpy.context.view_layer.update()
+    if len(rig.data.bones)!=plan['bone_count']:
+        raise ValueError('物理骨快照与导出计划不一致')
     bake_snapshot_mix(obj)
     obj.data.update()
     # Resolve source slot identities before replacing materials; clear() resets face indices.
@@ -110,6 +126,14 @@ def export():
     from collections import Counter
     count=Counter(p.material_index for p in mesh.polygons)
     if [count[i] for i in range(len(plan['slots']))]!=[s['tris'] for s in plan['slots']]:raise ValueError('Slot triangle counts changed')
+    for chain in plan.get('physics_chains',()):
+        for source,dest in zip(chain.get('source_bones',chain['bones']),chain['bones'],strict=True):
+            if source==dest:continue
+            group=obj.vertex_groups.get(source)
+            rig.data.bones[source].name=dest
+            if group is not None and group.name!=dest:group.name=dest
+            if not rig.data.bones.get(dest) or (group is not None and group.name!=dest):
+                raise ValueError('无法映射物理骨名 '+source)
     obj.name=plan['object']
     rig.name=rig.data.name='Armature'
     factor=Matrix.Scale(100.,4)

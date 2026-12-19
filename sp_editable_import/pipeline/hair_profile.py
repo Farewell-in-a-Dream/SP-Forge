@@ -265,7 +265,7 @@ def verify_hair_profile(a, plan, *, decoded=None):
     _require(unpack_from('<Q', a, header[6] + 8 * hash_index)[0] == objecthash(expected_path.rsplit('/', 1)[-1]),
              'RenderingPhysicsAsset 导入对象不符')
     for key, optional in (('PhysicsAsset', 'phys'), ('ShadowPhysicsAsset', 'shadow'), ('PostProcessAnimBlueprint', 'post')):
-        if not plan.get(optional) and (optional != 'post' or not plan.get('controls')) and key in props:
+        if not plan.get(optional) and (optional != 'post' or not ((plan.get('controls') and not plan.get('passive_palette')) or any(c['enabled'] for c in plan.get('physics_chains',())))) and key in props:
             _require(_field(props, key, ('ObjectProperty',)) == bytes(4), f'头发写入了未配置的 {key} 引用')
 
     screens = profile['screens']

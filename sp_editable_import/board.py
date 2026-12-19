@@ -1,11 +1,42 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A single pinned node editor per character. Frames are cosmetic, IDs decide ownership."""
 import bpy
-import json
+import json, re
 from .delivery import require
 
 MAT='SPForgeMaterial';MI='SPForgeInstance';SW='SPForgeSwitch';TREE='SPForgeNodeTree'
-GROUP='SPForgeMaterialGroup';GROUP_OUT='加入材质组';NODE_TYPES=(MAT,MI,SW,GROUP)
+GROUP='SPForgeMaterialGroup';GROUP_OUT='显隐控制';NODE_TYPES=(MAT,MI,SW,GROUP)
+
+_NUMBERED = re.compile(r'\.[0-9]{3,}\Z')
+
+
+def numbered(obj):
+    """Only Blender's trailing object counter, never an asset or material name."""
+    return obj is not None and _NUMBERED.search(obj.name) is not None
+
+
+def material_owner(obj,scene=None):
+    if not numbered(obj):
+        return obj
+    scope=obj.get('sp_id')
+    if not scope:
+        return None
+    scene=scene if scene is not None else bpy.context.scene
+    rig=obj.find_armature()
+    options=[o for o in scene.objects if o.type=='MESH' and not numbered(o)
+             and not o.library and o.get('sp_id')==scope and o.get('sp_origin')
+             and o.get('sp_root')==obj.get('sp_root') and o.find_armature()==rig]
+    if len(options)==1:
+        return options[0]
+    base=re.sub(r'(?:\.[0-9]{3,})+\Z','',obj.name)
+    return next((o for o in options if o.name==base),None)
+
+
+def require_material_owner(obj,scene):
+    main=material_owner(obj,scene)
+    require(main is not None,'找不到同一部件无数字后缀的主网格，请保留原网格并合并分离件')
+    return main
+
 
 def members(scene,root):
     return [o for o in scene.objects if o.type=='MESH' and not o.library and o.get('sp_root')==root and o.get('sp_id') and o.get('sp_manifest_digest')]
@@ -47,7 +78,9 @@ def adopt_legacy(tree,old,frame):
                 t.modifier=n.modifier;t.hotkey=n.hotkey
                 if n.bl_idname==MI:
                     for c in n.colors:t.colors.add().filename=c.filename
-            while len(t.inputs)<len(n.inputs):t.inputs.new('NodeSocketShader','新部件')
+            while len(t.inputs)<len(n.inputs):
+                if t.bl_idname in (SW,GROUP):new_control_input(t)
+                else:t.inputs.new('NodeSocketShader','材质分配')
             for orig,dest in zip(n.inputs,t.inputs):dest.name=orig.name
         mapping[n]=t;positions[t]=pos
     if old!=tree:
@@ -73,7 +106,9 @@ def attach(obj,meta):
         if not tree.get('board_v1'):
             tree['hero_root']=root;tree['board_v1']=True;tree.name='SP · '+meta['layout']['character']
         frame=create_frame(tree,obj,meta)
-        if old:adopt_legacy(tree,old,frame)
+        if old:
+            upgrade_routes(old)
+            adopt_legacy(tree,old,frame)
         obj['sp_tree']=tree
     return tree,create_frame(tree,obj,meta)
 
@@ -87,23 +122,111 @@ def connect(source,target):
             if frame:
                 pos=node.location_absolute.copy();mark(node,frame);node.location_absolute=pos
 
+def output_for(node,target):
+    if node.bl_idname==MAT and target.bl_idname in (SW,GROUP):
+        return node.outputs[1]
+    return node.outputs[0]
+
+
+def new_control_input(node):
+    pin=node.inputs.new('NodeSocketBool','显隐输入')
+    pin.hide_value=True
+    pin.link_limit=1
+    return pin
+
+
+def new_control_output(node):
+    pin=node.outputs.new('NodeSocketBool',GROUP_OUT)
+    pin.hide_value=True
+    pin.link_limit=1
+    return pin
+
+
+def create_routes(node):
+    if node.bl_idname==MAT:
+        node.outputs.new('NodeSocketShader','材质分配').link_limit=1
+    else:
+        new_control_input(node)
+    new_control_output(node)
+    node['sp_dual_routes']=1
+
+
+def upgrade_routes(tree):
+    """Resolve a legacy chain once while the old endpoints still exist.
+    Don't touch the native sockets or their links. No file is saved here.
+    """
+    old=[n for n in tree.nodes if n.bl_idname in (MAT,SW,GROUP) and not n.get('sp_dual_routes')]
+    if not old:return
+    oldset=set(old)
+    parents={};bindings={};edges=[];targets=[]
+    for link in list(tree.links):
+        src,dst=link.from_node,link.to_node
+        if src.bl_idname not in (MAT,SW,GROUP):continue
+        if dst.bl_idname in (SW,GROUP):
+            require(src not in parents,'旧图中存在两条显隐分支，请先将开关与组串联 '+(src.label or src.name))
+            parents[src]=dst
+            if src in oldset or dst in oldset:
+                edges.append((src,dst,list(dst.inputs).index(link.to_socket),link.is_muted,link))
+        elif dst.bl_idname==MI:
+            require(src not in bindings,'旧图中材质实例绑定不唯一 '+(src.label or src.name))
+            bindings[src]=(dst,link.is_muted)
+            if src in oldset and src.bl_idname!=MAT:targets.append(link)
+    # In 1.3.5 an explicit assignment overrides an inherited one. Compute the
+    # effective target before disconnecting anything; never infer it from a peer.
+    inherited=[]
+    for part in old:
+        if part.bl_idname!=MAT or part.get('locked') or part in bindings:continue
+        cur=part;seen=set()
+        while cur in parents and cur not in bindings:
+            require(cur not in seen,'旧图中有循环，请先解开 '+part.name)
+            seen.add(cur);cur=parents[cur]
+        if cur in bindings:
+            inst,muted=bindings[cur]
+            require(part.get('scope')==inst.get('scope'),'旧图跨部件绑定 '+part.name)
+            inherited.append((part,inst,muted))
+    for link in targets:tree.links.remove(link)
+    for *_,link in edges:tree.links.remove(link)
+    for n in old:
+        if n.bl_idname==MAT:
+            if not n.outputs:n.outputs.new('NodeSocketShader','材质分配')
+            n.outputs[0].name='材质分配'
+            n.outputs[0].link_limit=1
+            for pin in list(n.outputs)[1:]:n.outputs.remove(pin)
+            new_control_output(n).enabled=not n.get('locked')
+        else:
+            count=max(1,len(n.inputs))
+            n.inputs.clear();n.outputs.clear()
+            for _ in range(count):new_control_input(n)
+            new_control_output(n)
+        n['sp_dual_routes']=1
+    for src,dst,index,muted,_ in edges:
+        tree.links.new(output_for(src,dst),dst.inputs[index]).is_muted=muted
+    for src,dst,muted in inherited:
+        # Allocate directly. Reusing an enabled input here could displace a
+        # manually wired material before Blender refreshes linked flags.
+        pin=dst.inputs.new('NodeSocketShader','材质分配')
+        tree.links.new(src.outputs[0],pin).is_muted=muted
+    tree['sp_routes_version']=2
+
+
 def validate_route(source,pin,target,socket=None):
     a,b=source.bl_idname,target.bl_idname
-    if pin.name==GROUP_OUT:
-        require(a in (MAT,SW) and b==GROUP,'「加入材质组」只能连到材质组')
-        require(not source.get('locked'),'锁定的原始材质球不能加入材质组')
-    else:
-        require((a,b) in ((MAT,MI),(MAT,SW),(SW,MI),(GROUP,SW)),
-                '材质球经可选切换连到原始实例，材质组连到切换节点')
+    if a==MAT and pin==source.outputs[0]:
+        require(b==MI,'绿色材质分配只接原材质实例。开关或组请用紫色显隐控制')
+        native=socket is not None and socket.name.startswith('原槽 ')
         if source.get('locked'):
-            require(b==MI and (socket is None or socket.name.startswith('原槽 ')),'锁定的原始材质球只能维持原始绑定')
-        elif b==MI and socket is not None:
-            require(not socket.name.startswith('原槽 '),'自定义部件不能占用锁定的原槽插口')
+            require(socket is None or native,'锁定的原始材质球只能维持原始绑定')
+        else:require(not native,'自定义部件不能占用锁定的原槽插口')
+        return
+    require(a in (MAT,SW,GROUP) and not source.get('locked'),'原始材质球不能参与显隐控制')
+    require(b in (SW,GROUP) and pin==output_for(source,target),
+            '紫色显隐控制只能接开关或材质组。原材质实例请从材质球单独连接')
 
 
 def validate_links(tree,repair=False):
     # User-drawn wires bypass the Python add_link helper. Check them again at
     # compilation, even during the interval before the next editor timer.
+    upgrade_routes(tree)
     bad=[]
     pending=[]
 
@@ -131,6 +254,7 @@ def validate_links(tree,repair=False):
         if len(waiting)==len(pending):break
         pending=waiting
     if bad:tree['wire_notice']=bad[-1]
+    elif tree.get('wire_notice')=='「加入材质组」只能连到材质组':del tree['wire_notice']
     return bad
 
 def place(n,frame,x,y):
@@ -170,22 +294,34 @@ def arrange(tree):
     import math
     frames=[n for n in tree.nodes if n.bl_idname=='NodeFrame' and n.get('scope')]
     columns=max(1,math.ceil(math.sqrt(len(frames))))
-    positions={MAT:-460,SW:-185,MI:300}
-    if any(n.bl_idname==GROUP for n in tree.nodes):positions.update({GROUP:680,'outfit':969})
-    stride=1710 if GROUP in positions else 1290
+    # Levelise the actual wires instead of assigning groups a special lane.
+    layouts=[]
+    for frame in frames:
+        nodes=[n for n in tree.nodes if n.bl_idname in NODE_TYPES and n.get('scope')==frame['scope']]
+        inputs={n:set(l.from_node for pin in n.inputs for l in pin.links) for n in nodes}
+        level={}
+        pending=set(nodes)
+        while pending:
+            ready=[n for n in pending if not (inputs[n] & pending)]
+            if not ready:ready=list(pending)  # layout must remain usable while editing an invalid cycle
+            for n in ready:level[n]=1+max((level.get(src,0) for src in inputs[n]),default=-1)
+            pending.difference_update(ready)
+        last=max((level[n] for n in nodes if n.bl_idname!=MI),default=0)+1
+        for n in nodes:
+            if n.bl_idname==MI:level[n]=last
+        layouts.append((frame,nodes,level,last))
+    stride=max((max(1290,810+330*last) for _,_,_,last in layouts),default=1290)
     y=0;depth=0
-    for i,f in enumerate(frames):
+    for i,(f,nodes,level,last) in enumerate(layouts):
         if i%columns==0:y-=depth;depth=0
-        f.location=((i%columns)*stride,y);ys=dict.fromkeys(positions,260)
-        for n in tree.nodes:
-            if n.bl_idname not in ys or n.get('scope')!=f['scope']:continue
-            column=n.bl_idname
-            if column==SW and GROUP in positions and any(l.from_node.bl_idname==GROUP for s in n.inputs for l in s.links):column='outfit'
-            n.parent=f;n.location=(positions[column],ys[column])
-            if column==MI:ys[column]-=instance_step(n)
-            elif column in (SW,GROUP,'outfit'):ys[column]-=155+24*len(n.inputs)
-            else:ys[column]-=146
-        depth=max(depth,450-min(ys.values()))
+        f.location=((i%columns)*stride,y)
+        ys={}
+        for n in nodes:
+            column=level[n];top=ys.get(column,260)
+            n.parent=f;n.location=(-460+330*column,top)
+            step=instance_step(n) if n.bl_idname==MI else (190+24*len(n.inputs) if n.bl_idname in (SW,GROUP) else 146)
+            ys[column]=top-max(step,n.dimensions.y+30)
+        depth=max(depth,450-min(ys.values(),default=260))
 
 def view(ctx,win,area,tree):
     region=next(r for r in area.regions if r.type=='WINDOW')

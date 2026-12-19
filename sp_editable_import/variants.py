@@ -29,7 +29,7 @@ def expand_variants(plans,targets,mode):
             require(ver==10 and leaf==other.stem and dst.lods,'自动添加变体需要同名的 UEFormat v10 网格')
             a=src.skeleton.bones;b=dst.skeleton.bones;lod=dst.lods[0]
             bridge.validate(lod,dst.skeleton)
-            require(len(a)==len(b)==p['bone_count'] and [(j.name,j.parent_index) for j in a]==[(j.name,j.parent_index) for j in b], '变体骨架名或父级不兼容，请分别制作')
+            require(len(a)==len(b)==p.get('native_count',p['bone_count']) and [(j.name,j.parent_index) for j in a]==[(j.name,j.parent_index) for j in b], '变体骨架名或父级不兼容，请分别制作')
             for x,y in zip(a,b):
                 require(np.linalg.norm(np.subtract(x.position,y.position))<=.00002 and np.allclose(x.rotation,y.rotation,atol=1e-6,rtol=0) and np.allclose(x.scale,y.scale,atol=1e-6,rtol=0),'变体静置姿势差异过大 '+x.name)
             stamp=sidecar_stamp(other)

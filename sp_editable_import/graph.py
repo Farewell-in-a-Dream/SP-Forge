@@ -5,7 +5,7 @@ from pathlib import Path
 from bpy.props import StringProperty,EnumProperty,CollectionProperty,IntProperty
 from . import board
 from .delivery import KEYS,MODIFIERS,require,chord,base_map,color_binding,color_file,local,control_groups
-from .outfit import input_links, read_groups, outfit_controls
+from .outfit import input_links, PartGraph, display
 from .refresh_sidecar import forget_unwatched, observe, warning_for
 
 TREE='SPForgeNodeTree'; MAT='SPForgeMaterial'; MI='SPForgeInstance'; SW='SPForgeSwitch'
@@ -48,13 +48,7 @@ class SPBase:
     def poll(cls,tree):return tree.bl_idname==TREE
 
 def group_socket(node):
-    pin=next((s for s in node.outputs if s.name==GROUP_OUT),None)
-    if pin is None:
-        pin=node.outputs.new('NodeSocketShader',GROUP_OUT)
-        pin.link_limit=1
-    enabled=not node.get('locked')
-    if pin.enabled!=enabled:pin.enabled=enabled
-    return pin
+    return node.outputs[1] if node.bl_idname==MAT else node.outputs[0]
 
 
 def _slot_origin(material):
@@ -71,7 +65,7 @@ def inherit_slot_origin(source, part):
 
 def direct_slot_choices(node):
     """Return the native slots on the instance used by this direct graph link."""
-    if node.mute or node.get('locked') or any(pin.is_linked for pin in node.outputs if pin.name == GROUP_OUT):
+    if node.mute or node.get('locked'):
         return {}
     links = node.outputs[0].links
     if len(links) != 1 or not links[0].is_valid or links[0].is_muted:
@@ -135,14 +129,14 @@ class SPMaterial(SPBase,bpy.types.Node):
     bl_icon='MATERIAL'
     def init(self,ctx):
         self.width=220;self.use_custom_color=True
-        s=self.outputs.new('NodeSocketShader','部件');s.link_limit=1
-        group_socket(self)
+        board.create_routes(self)
     def draw_buttons(self,ctx,ui):
         if self.get('locked'):
             ui.label(text='导出补三角' if self.get('missing') else '原始绑定',icon='LOCKED')
             ui.label(text=self.get('target_name',''),icon='SHADING_TEXTURE')
         else:
-            ui.label(text='自定义材质球',icon='MATERIAL')
+            if not self.outputs[0].is_linked:ui.label(text='未分配材质',icon='ERROR')
+            else:ui.label(text='自定义材质球',icon='MATERIAL')
             choices = direct_slot_choices(self)
             mat = self.get('material_ref')
             if len(choices) > 1 and mat:
@@ -240,20 +234,19 @@ class SPSwitch(SPBase,bpy.types.Node):
     bl_icon='EVENT_F7'
     modifier:EnumProperty(name='组合',items=MOD_ITEMS,default='NONE')
     hotkey:EnumProperty(name='快捷键',items=KEY_ITEMS,default='F7')
-    caption:StringProperty(name='按钮',default='',maxlen=40,description='留空时使用材质球名或总开关')
+    caption:StringProperty(name='按钮',default='',maxlen=40,description='留空时使用部件名或部件切换')
     def init(self,ctx):
         self.width=210;self.use_custom_color=True;self.color=(.36,.23,.10)
-        self.inputs.new('NodeSocketShader','部件');self.outputs.new('NodeSocketShader','到材质实例').link_limit=1
-        group_socket(self)
+        board.create_routes(self)
         self.modifier,self.hotkey=available(self.id_data,self,[(m,k) for m in MODIFIERS for k in KEYS])
     def draw_label(self):
-        return '总开关' if any(link.from_node.bl_idname==GROUP for link in input_links(self)) else self.bl_label
+        return self.bl_label
     def draw_buttons(self,ctx,ui):
         ui.prop(self,'caption');draw_key(ui,self,'modifier','hotkey')
-        groups=[link.from_node for link in input_links(self) if link.from_node.bl_idname==GROUP]
-        if groups:
-            ui.label(text='按输入顺序轮换，第一组默认')
-            ui.label(text='默认组 · '+(groups[0].caption.strip() or groups[0].name),icon='RADIOBUT_ON')
+        linked=input_links(self)
+        if linked:
+            ui.label(text=f'从上到下 {len(linked)} 档，再全关')
+            ui.label(text='首档  '+display(linked[0].from_node),icon='RADIOBUT_ON')
 
 
 class SPMaterialGroup(SPBase,bpy.types.Node):
@@ -264,8 +257,7 @@ class SPMaterialGroup(SPBase,bpy.types.Node):
 
     def init(self,ctx):
         self.width=218;self.use_custom_color=True;self.color=(.19,.32,.36)
-        self.inputs.new('NodeSocketShader','加入部件或开关')
-        self.outputs.new('NodeSocketShader','到切换节点').link_limit=1
+        board.create_routes(self)
 
     def draw_buttons(self,ctx,ui):
         ui.prop(self,'caption')
@@ -273,18 +265,26 @@ class SPMaterialGroup(SPBase,bpy.types.Node):
 def add_link(tree,source,target):
     require(source.id_data==tree and target.id_data==tree,'两个节点不在同一张角色蓝图内')
     require(source.outputs,'此节点没有可连接的输出')
-    pin=group_socket(source) if target.bl_idname==GROUP and source.bl_idname in (MAT,SW) else source.outputs[0]
+    pin=board.output_for(source,target)
     board.validate_route(source,pin,target)
     board.connect(source,target)
     if any(link.to_node==target for link in pin.links):return
-    if target.bl_idname==GROUP or source.bl_idname==GROUP:
-        require(not pin.is_linked,'请先断开已有的材质组连线 '+(source.label or source.name))
+    require(not pin.is_linked,'该插口已有连接，请先断开旧线 '+(source.label or source.name))
     spare=ensure_inputs(target)
     tree.links.new(pin,spare)
     ensure_inputs(target)
 
 def materials(obj,meta):
     base={x['id']:x for x in meta['slots']};result={};seen=set()
+    if board.numbered(obj):
+        # A state preview only needs known native slots. Never assign a custom
+        # identity or package owner to a material on a separated piece.
+        for i,slot in enumerate(obj.material_slots):
+            m=slot.material
+            uid=m.get('sp_uid') if m else None
+            if uid in base and obj.get('sp_base_'+uid,m)==m:
+                result[uid]=(i,m)
+        return result
     # A copied material inherits all ID properties. Preserve the pre-existing
     # node binding even if the copy was moved ahead of the original in Blender.
     tree=obj.get('sp_tree')
@@ -312,14 +312,30 @@ def materials(obj,meta):
 def ensure_inputs(node):
     spare=[s for s in node.inputs if not s.name.startswith('原槽 ') and not s.is_linked]
     if not spare:
-        label='加入部件或开关' if node.bl_idname==GROUP else '新部件'
-        return node.inputs.new('NodeSocketShader',label)
+        if node.bl_idname in (SW,GROUP):return board.new_control_input(node)
+        return node.inputs.new('NodeSocketShader','材质分配')
     for s in spare[1:]:node.inputs.remove(s)
     return spare[0]
 
 def sync(obj):
+    if board.numbered(obj):
+        main=board.material_owner(obj)
+        if main is None:
+            return obj.get('sp_tree'),{},{},{}
+        obj=main
     meta=json.loads(obj['sp_origin']);tree=obj.get('sp_tree');refs={s['id']:s for s in meta['slots']}
     tree,frame=board.attach(obj,meta);scope=obj['sp_id']
+    board.upgrade_routes(tree)
+    # Separate (P) copies the shared scope. A sleeve may have had its unused
+    # slots stripped: keep material nodes that still live on another piece.
+    retained=set()
+    known={n.get('material_ref') for n in tree.nodes if n.get('scope')==scope and n.bl_idname==MAT and n.get('material_ref')}
+    for sibling in bpy.context.scene.objects:
+        if (sibling!=obj and sibling.type=='MESH' and sibling.get('sp_id')==scope
+                and sibling.get('sp_tree')==tree and sibling.find_armature()==obj.find_armature()):
+            # Read only existing, already linked material identities for retention.
+            # New or copied materials on a numbered object cannot create a node.
+            retained.update(s.material.get('sp_part') for s in sibling.material_slots if s.material in known)
     actual=materials(obj,meta);instances={};nodes={};paths=list(dict.fromkeys(r['material_path'] for r in refs.values()))
     for n in list(tree.nodes):
         if n.get('scope')!=scope:continue
@@ -329,7 +345,7 @@ def sync(obj):
             else:instances[k]=n
         elif n.bl_idname==MAT:
             k=n.get('uid')
-            if (k not in refs and k not in actual) or k in nodes:tree.nodes.remove(n)
+            if (k not in refs and k not in actual and k not in retained) or k in nodes:tree.nodes.remove(n)
             else:nodes[k]=n
     for i,path in enumerate(paths):
         if path not in instances:
@@ -346,7 +362,7 @@ def sync(obj):
         n=nodes[uid]
         if n.label!=title:n.label=title
         if n.get('locked')!=locked:n['locked']=locked
-        group_socket(n)
+        if group_socket(n).enabled==locked:group_socket(n).enabled=not locked
         if n.get('missing')!=(not m):n['missing']=not m
         if not locked and n.get('material_ref')!=m:n['material_ref']=m
         if locked:
@@ -376,23 +392,20 @@ def sync(obj):
         if old:restored=True
     if restored:board.compact_legacy(instances.values())
     for n in tree.nodes:
-        if n.bl_idname==SW:group_socket(n)
+        if n.bl_idname==MI:
+            for pin in n.inputs:
+                if not pin.name.startswith('原槽 ') and pin.name!='材质分配':pin.name='材质分配'
         if n.bl_idname in (MI,SW,GROUP):ensure_inputs(n)
     return tree,actual,nodes,instances
 
 def compile_slots(obj,meta):
+    require(not board.numbered(obj),'请以不带 .001 等数字后缀的原网格为活动对象，Ctrl+J 合并分离件后导出')
     tree,actual,nodes,instances=sync(obj)
     board.validate_links(tree);scope=obj['sp_id']
-    group_members,total_switches,parents=read_groups(tree,scope)
-    base={r['id']:r for r in meta['slots']};slots=[];small_switches={};part_slots={};counts={}
+    branches=PartGraph(tree,scope)
+    base={r['id']:r for r in meta['slots']};slots=[];part_slots={};counts={}
     for f in obj.data.polygons:counts[f.material_index]=counts.get(f.material_index,0)+len(f.vertices)-2
     require(not (counts.keys()-{i for i,m in actual.values()}),'有面分配到空材质槽，请给这些面指定材质球')
-    def next_node(n):
-        links=list(n.outputs[0].links)
-        require(len(links)==1 and not n.mute and not links[0].is_muted and links[0].is_valid,'请将 '+(n.label or n.name)+' 连到唯一的材质实例')
-        dest=links[0].to_node
-        require(dest.get('scope')==scope,'禁止跨部件连接 '+(n.label or n.name))
-        return dest
     for uid,ref in base.items():
         i,m=actual.get(uid,(None,None));count=counts.get(i,0)
         if m:require(m.get('sp_material_path')==ref['material_path'] and m.get('sp_slot_name')==ref['name'],'原槽绑定被修改 '+ref['name'])
@@ -403,12 +416,17 @@ def compile_slots(obj,meta):
     # Creation order in the graph remains stable when Blender reorders slots.
     parts=[n for n in tree.nodes if n.bl_idname==MAT and n.get('scope')==scope and n.get('uid') not in base]
     for node in parts:
-        uid=node['uid'];i,m=actual[uid];count=counts.get(i,0)
+        uid=node['uid']
+        require(uid in actual,'材质仍在其他分离件上，请合并到原网格后导出 · '+node.label)
+        i,m=actual[uid];count=counts.get(i,0)
         if not count:continue
-        target=next_node(node);sw=target if target.bl_idname==SW else None
-        if sw:target=next_node(sw)
-        require(target.bl_idname==MI and not target.mute and instances.get(target.get('path'))==target,'只支持 材质球 → 可选切换 → 原材质实例')
-        if not sw and node not in parents:
+        wires=list(node.outputs[0].links)
+        require(len(wires)==1 and not node.mute and not wires[0].is_muted and wires[0].is_valid,
+                '请把「'+m.name+'」的绿色材质分配直接连到一个原材质实例')
+        target=wires[0].to_node
+        require(target.bl_idname==MI and not target.mute and instances.get(target.get('path'))==target,
+                '请检查「'+m.name+'」的原材质实例绑定')
+        if node not in branches.controlled:
             # A directly linked part is an editing convenience. Keep it on
             # the original section so it receives the game's native material,
             # visibility and per-slot parameters even with no panel running.
@@ -422,19 +440,9 @@ def compile_slots(obj,meta):
             continue
         slot_index=len(slots)
         part_slots[node]=[slot_index]
-        if sw:
-            group=small_switches.setdefault(sw,dict(key=shortcut(sw),label=sw.caption.strip() or m.name,slots=[],node=sw.name))
-            group['slots'].append(slot_index)
         slots.append(dict(slot='SP_P'+uid[:14]+'X',title=m.name,material=target['path'],source_index=i,placeholder=False,tris=count,uid=uid))
     for i,s in enumerate(slots):s['import_name']=f'SPF_{i:03d}X'
-    switch_slots={node:row['slots'] for node,row in small_switches.items()}
-    controls=outfit_controls(group_members,total_switches,parents,part_slots,switch_slots,shortcut)
-    controls.extend(small_switches.values())
-    for node,row in small_switches.items():
-        for choice in controls:
-            if choice.get('kind')!='outfit' or set(row['slots']).isdisjoint(choice['slots']):continue
-            require(any(set(row['slots']).issubset(branch['slots']) for branch in choice['choices']),
-                    '一个小开关不能跨套装控制部件，请把开关的「加入材质组」接到同一个组 · '+row['label'])
+    controls=branches.controls(part_slots,shortcut)
     for path in original_by_mi:
         n=instances[path]
         if not n.colors:continue
@@ -457,10 +465,10 @@ class SP_OT_open_graph(bpy.types.Operator):
     bl_idname='spforge.open_graph';bl_label='打开角色蓝图 · 独立窗口'
     def execute(self,ctx):
         try:
-            obj=ctx.active_object;warning=observe(obj,force=True);tree=sync(obj)[0]
+            obj=board.require_material_owner(ctx.active_object,ctx.scene);warning=observe(obj,force=True);tree=sync(obj)[0]
             if warning:self.report({'WARNING'},obj.name+' · '+warning)
             for peer in board.members(ctx.scene,obj['sp_root']):
-                if peer!=obj:
+                if peer!=obj and not board.numbered(peer):
                     warning=observe(peer,force=True);sync(peer)
                     if warning:self.report({'WARNING'},peer.name+' · '+warning)
             board.validate_links(tree,repair=True)
@@ -508,89 +516,73 @@ def place_after(node,selected):
                             max(n.location_absolute.y for n in selected))
 
 
+def wrap_selection(ctx,kind):
+    tree=ctx.space_data.edit_tree
+    board.upgrade_routes(tree)
+    parts=[n for n in tree.nodes if n.select and n.bl_idname in board.NODE_TYPES]
+    require(all(n.bl_idname in (MAT,SW,GROUP) and not n.get('locked') for n in parts),
+            '请选择自定义材质球、开关或材质组')
+    obj=ctx.active_object
+    scope=parts[0].get('scope') if parts else (obj.get('sp_id') if obj and obj.get('sp_tree')==tree else None)
+    require(scope and all(n.get('scope')==scope for n in parts),'请选择同一网格中的节点')
+    frame=board.frame_for(tree,scope)
+    require(frame is not None,'找不到当前网格的蓝图分区')
+    # Splice into the first occupied parent input, leaving unrelated wires in place.
+    branch=[l for n in parts for l in group_socket(n).links]
+    parents={l.to_node for l in branch}
+    require(len(parents)<=1 and not parents.intersection(parts),'请选同一层的部件，或先断开通往其他分支的连线')
+    target=next(iter(parents),None)
+    pins=list(target.inputs) if target else []
+    order={l.from_node:pins.index(l.to_socket) for l in branch}
+    parts.sort(key=lambda n:(order.get(n,len(pins)),-n.location_absolute.y,n.location_absolute.x,n.name))
+    destination=pins[min(order.values())] if order else None
+    # Only change the visibility branch. Materials may use different instances.
+    removed=[]
+    node=tree.nodes.new(kind)
+    try:
+        board.mark(node,frame)
+        if kind==GROUP:
+            used={n.caption.strip() for n in tree.nodes if n!=node and n.bl_idname==GROUP and n.get('scope')==scope}
+            node.caption=next(f'材质组 {i}' for i in range(1,len(used)+2) if f'材质组 {i}' not in used)
+        elif len(parts)==1:node.caption=display(parts[0])
+        if parts:place_after(node,parts)
+        else:node.location_absolute=ctx.space_data.cursor_location
+        for l in branch:
+            removed.append((l.from_socket,l.to_socket))
+            tree.links.remove(l)
+        for n in parts:add_link(tree,n,node)
+        if target:
+            tree.links.new(node.outputs[0],destination)
+        activate_node(tree,node)
+        return {'FINISHED'}
+    except Exception:
+        tree.nodes.remove(node)
+        for pin,socket in removed:
+            if not pin.is_linked and not socket.is_linked:tree.links.new(pin,socket)
+        raise
+
+
 class SP_OT_add_material_group(bpy.types.Operator):
     bl_idname='spforge.add_material_group';bl_label='添加材质组';bl_options={'UNDO'}
-    bl_description='为选中的自定义材质球或切换节点建立材质组，保留原来的材质实例连线'
-
+    bl_description='组合材质球、开关或组，同一组内的部件同时显示，已有开关保持独立'
     @classmethod
     def poll(cls,ctx):return graph_editor(ctx)
-
     def execute(self,ctx):
-        tree=ctx.space_data.edit_tree
-        selected=[n for n in tree.nodes if n.select and n.bl_idname in board.NODE_TYPES]
-        group=None
-        try:
-            if selected:
-                require(all(n.bl_idname in (MAT,SW) and not n.get('locked') for n in selected),'请选择自定义材质球或切换节点，原槽不能加入材质组')
-                scope=selected[0].get('scope')
-                require(scope and all(n.get('scope')==scope for n in selected),'请选择同一网格的材质球或切换节点')
-                require(all(not group_socket(n).is_linked for n in selected),'请先断开已加入的材质组')
-                frame=board.frame_for(tree,scope)
-            else:
-                obj=ctx.active_object
-                frame=board.frame_for(tree,obj.get('sp_id')) if obj and obj.get('sp_tree')==tree else None
-                require(frame is not None,'请先选择网格或该网格的自定义材质球')
-                scope=frame['scope']
-            require(frame is not None,'找不到当前网格的蓝图分区')
-            used={n.caption.strip() for n in tree.nodes if n.bl_idname==GROUP and n.get('scope')==scope}
-            group=tree.nodes.new(GROUP);board.mark(group,frame)
-            group.caption=next(f'材质组 {i}' for i in range(1,len(used)+2) if f'材质组 {i}' not in used)
-            if selected:place_after(group,selected)
-            else:group.location_absolute=ctx.space_data.cursor_location
-            for n in selected:add_link(tree,n,group)
-            activate_node(tree,group)
-            return {'FINISHED'}
+        try:return wrap_selection(ctx,GROUP)
         except (RuntimeError,ValueError) as exc:
-            if group is not None:tree.nodes.remove(group)
             self.report({'ERROR'},str(exc));return {'CANCELLED'}
 
 
 class SP_OT_toggle(bpy.types.Operator):
     bl_idname='spforge.add_switch';bl_label='插入切换键';bl_options={'UNDO'}
-    bl_description='给自定义材质球插入切换键，或将选中的多个材质组接到总开关'
-
+    bl_description='材质球、开关和组可以混接。按插口从上到下切换，末档全关'
     @classmethod
     def poll(cls,ctx):return graph_editor(ctx)
-
-    def connect_groups(self,tree,groups):
-        switch=None
-        try:
-            require(len(groups)>=2,'至少选中两个材质组来创建总开关')
-            scope=groups[0].get('scope')
-            require(scope and all(n.get('scope')==scope for n in groups),'不能将不同网格的材质组接到同一个总开关')
-            require(all(not n.outputs[0].is_linked for n in groups),'选中的材质组已有总开关，请先断开连线')
-            groups.sort(key=lambda n:(-n.location_absolute.y,n.location_absolute.x,n.name))
-            switch=tree.nodes.new(SW);switch.caption='总开关'
-            for group in groups:add_link(tree,group,switch)
-            place_after(switch,groups)
-            activate_node(tree,switch)
-            return {'FINISHED'}
+    def execute(self,ctx):
+        try:return wrap_selection(ctx,SW)
         except (RuntimeError,ValueError) as exc:
-            if switch is not None:tree.nodes.remove(switch)
             self.report({'ERROR'},str(exc));return {'CANCELLED'}
 
-    def execute(self,ctx):
-        tree=ctx.space_data.edit_tree
-        selected=[n for n in tree.nodes if n.select and n.bl_idname in board.NODE_TYPES]
-        groups=[n for n in selected if n.bl_idname==GROUP]
-        if groups:
-            if len(groups)!=len(selected):
-                self.report({'ERROR'},'新增总开关时请只选材质组');return {'CANCELLED'}
-            return self.connect_groups(tree,groups)
-        selected=[n for n in selected if n.bl_idname==MAT and not n.get('locked')]
-        if not selected:
-            return bpy.ops.node.add_node('INVOKE_DEFAULT',type=SW,use_transform=True)
-        if len({n.get('scope') for n in selected})!=1:
-            self.report({'ERROR'},'不同网格的材质球不能共用开关');return {'CANCELLED'}
-        paths=set(l.to_node for n in selected for l in n.outputs[0].links)
-        if len(paths)>1 or any(n.bl_idname!=MI for n in paths):
-            self.report({'ERROR'},'请先选中直连同一实例或未连接的自定义材质球');return {'CANCELLED'}
-        sw=tree.nodes.new(SW);board.connect(selected[0],sw);sw.location_absolute=(selected[0].location_absolute.x+270,selected[0].location_absolute.y);sw.caption=selected[0].label
-        for n in selected:
-            for link in list(n.outputs[0].links):tree.links.remove(link)
-            add_link(tree,n,sw);n.select=False
-        if paths:add_link(tree,sw,paths.pop())
-        tree.nodes.active=sw;sw.select=True;return {'FINISHED'}
 
 def header(self,ctx):
     space=ctx.space_data
@@ -616,7 +608,7 @@ def refresh():
 
     def sync_visible(obj):
         nonlocal metadata_changed
-        if obj.as_pointer() not in watched:
+        if not board.numbered(obj) and obj.as_pointer() not in watched:
             watched.add(obj.as_pointer())
             prior_manifest=obj.get('sp_manifest_digest')
             prior_warning=warning_for(obj)
@@ -626,7 +618,9 @@ def refresh():
 
     obj=getattr(bpy.context,'active_object',None)
     if obj and obj.type=='MESH' and 'sp_manifest_digest' in obj and obj.mode=='OBJECT' and not obj.library:
-        try:sync_visible(obj)
+        try:
+            main=board.material_owner(obj)
+            if main and main.mode=='OBJECT':sync_visible(main)
         except (ValueError,RuntimeError,TypeError,AttributeError,KeyError,ReferenceError):pass
     for win in bpy.context.window_manager.windows:
         for a in win.screen.areas:

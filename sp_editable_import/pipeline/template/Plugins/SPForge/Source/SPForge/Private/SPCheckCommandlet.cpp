@@ -26,10 +26,15 @@
 #include "Animation/AttributesRuntime.h"
 #include "BonePose.h"
 #include "Components/Button.h"
+#include "Components/CanvasPanel.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Blueprint/WidgetLayoutLibrary.h"
 #include "Components/Border.h"
 #include "Components/TextBlock.h"
+#include "Components/WidgetSwitcher.h"
+#include "Components/Image.h"
+#include "Components/VerticalBox.h"
+#include "Components/HorizontalBox.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
@@ -47,14 +52,178 @@ USPCheckCommandlet::USPCheckCommandlet()
     IsEditor=true;IsServer=false;IsClient=false;LogToConsole=true;ShowErrorCount=true;
 }
 #define SP_REQUIRE(Test,Info) do{ if(!(Test)){UE_LOG(LogTemp,Error,TEXT("SP_VERIFY FAILED: %s"),TEXT(Info));return 1;}else{UE_LOG(LogTemp,Display,TEXT("SP_VERIFY PASS: %s"),TEXT(Info));} }while(false)
+#include "BoneControllers/AnimNode_AnimDynamics.h"
+namespace {
+int CheckDynamics(FSPSettings& Config,bool RequireMotion){
+    FEditorScriptExecutionGuard AllowScripts;
+    const FString Path=Config.Mesh+TEXT(".")+FPackageName::GetShortName(Config.Mesh);
+    auto* Mesh=LoadObject<USkeletalMesh>(nullptr,*Path);
+    SP_REQUIRE(Mesh && Mesh->GetSkeleton() && !Config.Dynamics.IsEmpty(),"physics mesh and skeleton loaded");
+    const auto* Host=Cast<UAnimBlueprintGeneratedClass>(Mesh->GetPostProcessAnimBlueprint().Get());
+    SP_REQUIRE(Host && Host->GetTargetSkeleton()==Mesh->GetSkeleton(),"physics host skeleton");
+    SP_REQUIRE(Host->GetLinkedAnimGraphNodeProperties().Num()==(Config.Post.IsEmpty()?0:1),"original post graph retained");
+    UWorld::InitializationValues Init;
+    Init.AllowAudioPlayback(false).CreatePhysicsScene(true).CreateNavigation(false).CreateAISystem(false)
+        .RequiresHitProxies(false).ShouldSimulatePhysics(false).SetTransactional(false);
+    UWorld* World=UWorld::CreateWorld(EWorldType::Game,false,NAME_None,nullptr,true,ERHIFeatureLevel::Num,&Init);
+    SP_REQUIRE(World,"physics probe world");
+    FWorldContext& Context=GEngine->CreateNewWorldContext(EWorldType::Game);
+    Context.SetCurrentWorld(World);
+    auto* Owner=World->SpawnActor<AActor>();
+    auto* Target=NewObject<USkeletalMeshComponent>(Owner);
+    Owner->SetRootComponent(Target);
+    Target->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+    Target->SetSkeletalMeshAsset(Mesh);
+    Target->RegisterComponent();
+    const int32 Result=[&]()->int32{
+        auto* Instance=Target->GetPostProcessInstance();
+        SP_REQUIRE(Instance && Instance->GetClass()==Host && Instance->GetLinkedInputPoseNode(),"dynamic post process instantiated");
+        const auto& Ref=Mesh->GetRefSkeleton();
+        TSet<int32> Added;
+        TArray<int32> Heads;
+        for(const FSPChain& Chain:Config.Dynamics){
+            int32 Parent=Ref.FindBoneIndex(Chain.Parent);
+            SP_REQUIRE(Parent!=INDEX_NONE,"anchor found");
+            for(FName Name:Chain.Bones){
+                const int32 Index=Ref.FindBoneIndex(Name);
+                SP_REQUIRE(Index!=INDEX_NONE && Ref.GetParentIndex(Index)==Parent && !Added.Contains(Index),"physics chain hierarchy");
+                if(Name==Chain.Bones[0])Heads.Add(Index);
+                Added.Add(Index);
+                Parent=Index;
+            }
+        }
+        struct FPairProbe { int32 Index, Driver; FVector Joint, Center; double Radius; };
+        TArray<FPairProbe> Pairs;
+        int32 Num=0;
+        for(auto* Field:Host->GetAnimNodeProperties()){
+            if(Field->Struct->GetFName()!=TEXT("AnimNode_AnimDynamics"))continue;
+            auto* Node=Field->ContainerPtrToValuePtr<FAnimNode_AnimDynamics>(Instance);
+            const auto* Record=Config.Dynamics.FindByPredicate([&](const auto& C){return C.Bones.Contains(Node->BoundBone.BoneName);});
+            SP_REQUIRE(Record && Node->PhysicsBodyDefinitions.Num()==1 &&
+                FMath::IsNearlyEqual(Record->Gravity,Node->GravityScale) &&
+                FMath::IsNearlyEqual(Record->Alpha,Node->Alpha),"dynamic node configuration");
+            SP_REQUIRE(Node->bOverrideAngularDamping && Node->bOverrideLinearDamping &&
+                       Node->AngularDampingOverride==Record->SolverDamping() &&
+                       Node->LinearDampingOverride==Record->SolverDamping() &&
+                       Node->AngularDampingOverride<1.f,"linear and angular damping match the requested decay");
+            SP_REQUIRE(Node->bUseSphericalLimits==!Record->Spheres.IsEmpty() && Node->SphericalLimits.Num()==Record->Spheres.Num(),"collision budget and enabled state");
+            const auto& Def=Node->PhysicsBodyDefinitions[0];
+            for(int32 J=0;J<Record->Spheres.Num();++J){
+                const auto& L=Node->SphericalLimits[J];const auto& S=Record->Spheres[J];
+                const int32 Driver=Ref.FindBoneIndex(S.Driver);
+                SP_REQUIRE(Driver!=INDEX_NONE && !Added.Contains(Driver) && L.DrivingBone.BoneName==S.Driver &&
+                    L.LimitType==ESphericalLimitType::Outer && FMath::IsNearlyEqual(L.LimitRadius,S.Radius) &&
+                    L.DrivingBone.IsValidToEvaluate(Instance->GetRequiredBones()),"outer sphere on available original bone");
+                FTransform Rest=Ref.GetRefBonePose()[Driver];
+                for(int K=Ref.GetParentIndex(Driver);K!=INDEX_NONE;K=Ref.GetParentIndex(K))Rest*=Ref.GetRefBonePose()[K];
+                SP_REQUIRE(Rest.TransformPosition(L.SphereLocalOffset).Equals(S.RestCenter,0.002),"collision proxy rest center roundtrip");
+                SP_REQUIRE((Record->ContactRadius>0.f)?
+                    (Def.CollisionType==AnimPhysCollisionType::CustomSphere && FMath::IsNearlyEqual(Def.SphereCollisionRadius,Record->ContactRadius)):
+                    Def.CollisionType==AnimPhysCollisionType::CoM,"no implicit extra thickness");
+                Pairs.Add(FPairProbe{Ref.FindBoneIndex(Node->BoundBone.BoneName),Driver,Def.LocalJointOffset,L.SphereLocalOffset,L.LimitRadius+Record->ContactRadius});
+            }
+            ++Num;
+        }
+        SP_REQUIRE(Num==Added.Num(),"one solver per active segment");
+        USkeletalMeshComponent* Reference=nullptr;
+        if(RequireMotion && !Pairs.IsEmpty()){
+            auto* Control=World->SpawnActor<AActor>();
+            Reference=NewObject<USkeletalMeshComponent>(Control);
+            Control->SetRootComponent(Reference);
+            Reference->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+            Reference->SetSkeletalMeshAsset(Mesh);
+            Reference->RegisterComponent();
+            auto* NoLimits=Reference->GetPostProcessInstance();
+            SP_REQUIRE(NoLimits && NoLimits!=Instance,"isolated no-contact control");
+            for(auto* Field:Host->GetAnimNodeProperties()){
+                if(Field->Struct->GetFName()!=TEXT("AnimNode_AnimDynamics"))continue;
+                auto* Node=Field->ContainerPtrToValuePtr<FAnimNode_AnimDynamics>(NoLimits);
+                Node->bUseSphericalLimits=false;
+                Node->SphericalLimits.Reset();
+            }
+        }
+        struct FStats {double Sum=0,Max=0;int32 Hits=0;};
+        FStats With,Without;
+        auto Measure=[&](USkeletalMeshComponent* Component,FStats& Stats){
+            const auto& Space=Component->GetComponentSpaceTransforms();
+            double Depth=0;
+            for(const auto& Pair:Pairs){
+                const auto Center=Space[Pair.Driver].TransformPosition(Pair.Center);
+                const auto Proxy=Space[Pair.Index].TransformPosition(Pair.Joint);
+                if(Center.ContainsNaN() || Proxy.ContainsNaN())return false;
+                Depth=FMath::Max(Depth,Pair.Radius-FVector::Dist(Center,Proxy));
+            }
+            Stats.Max=FMath::Max(Stats.Max,Depth);Stats.Sum+=Depth;
+            Stats.Hits+=Depth>0.01;
+            return true;
+        };
+        TMap<int32,double> MaxAngle;
+        double AnchorError=0,JointError=0;
+        for(int32 Frame=0;Frame<180;++Frame){
+            const double Phase=FMath::Min(Frame,144)*UE_PI/12.;
+            const float Dt=Frame<60 ? 1.f/60.f : (Frame<120?1.f/30.f:1.f/120.f);
+            const FVector Offset(6.*FMath::Sin(Phase),4.*(1.-FMath::Cos(Phase)),0.);
+            Target->SetWorldLocation(Offset);
+            Target->SetLastRenderTime(World->GetTimeSeconds());
+            Target->TickAnimation(Dt,false);Target->RefreshBoneTransforms();
+            if(Reference){
+                Reference->SetWorldLocation(Offset);Reference->SetLastRenderTime(World->GetTimeSeconds());
+                Reference->TickAnimation(Dt,false);Reference->RefreshBoneTransforms();
+                if(!Measure(Target,With)||!Measure(Reference,Without))return 1;
+            }
+            const auto Local=Target->GetBoneSpaceTransformsView();
+            if(Local.Num()!=Ref.GetNum())return 1;
+            for(const int32 Index:Added){
+                if(Local[Index].ContainsNaN() || !Local[Index].GetRotation().IsNormalized())return 1;
+                JointError=FMath::Max(JointError,FVector::Dist(Local[Index].GetTranslation(),Ref.GetRefBonePose()[Index].GetTranslation()));
+                if(JointError>50.){
+                    UE_LOG(LogTemp,Error,TEXT("SP_PHYS unstable frame=%d bone=%s offset_cm=%f"),Frame,*Ref.GetBoneName(Index).ToString(),JointError);
+                    return 1;
+                }
+                double& Peak=MaxAngle.FindOrAdd(Index);
+                Peak=FMath::Max(Peak,Local[Index].GetRotation().AngularDistance(Ref.GetRefBonePose()[Index].GetRotation()));
+            }
+            for(int Index:Heads){
+                const int Parent=Ref.GetParentIndex(Index);
+                if(!Local[Parent].Equals(Ref.GetRefBonePose()[Parent],0.002))return 1;
+                AnchorError=FMath::Max(AnchorError,FVector::Dist(Local[Index].GetTranslation(),Ref.GetRefBonePose()[Index].GetTranslation()));
+            }
+        }
+        for(const auto& Chain:Config.Dynamics){
+            double Peak=0;
+            for(FName Name:Chain.Bones)Peak=FMath::Max(Peak,MaxAngle.FindRef(Ref.FindBoneIndex(Name)));
+            UE_LOG(LogTemp,Display,TEXT("SP_DYNAMICS chain=%s frames=180 angle_deg=%f max_anchor_cm=%f max_joint_cm=%f"),
+                *Chain.Bones[0].ToString(),FMath::RadiansToDegrees(Peak),AnchorError,JointError);
+            SP_REQUIRE(JointError<0.05 && AnchorError<0.05 && (!RequireMotion || Peak>0.001),"stable physics chain with attached head");
+        }
+        if(Reference){
+            UE_LOG(LogTemp,Display,TEXT("SP_CONTACT frames=180 pairs=%d off_hits=%d on_hits=%d off_peak_cm=%.6f on_peak_cm=%.6f off_sum_cm=%.6f on_sum_cm=%.6f"),Pairs.Num(),Without.Hits,With.Hits,Without.Max,With.Max,Without.Sum,With.Sum);
+            Reference->UnregisterComponent();
+        }
+        if(!Pairs.IsEmpty())UE_LOG(LogTemp,Display,TEXT("SP_CONTACT verified pairs=%d"),Pairs.Num());
+        Target->ResetAnimInstanceDynamics(ETeleportType::ResetPhysics);
+        Target->TickAnimation(1.f/60.f,false);Target->RefreshBoneTransforms();
+        for(int Index:Added)if(Target->GetBoneSpaceTransformsView()[Index].ContainsNaN())return 1;
+        UE_LOG(LogTemp,Display,TEXT("SP_DYNAMICS DONE"));
+        return 0;
+    }();
+    Target->UnregisterComponent();
+    GEngine->DestroyWorldContext(World);
+    World->DestroyWorld(false);
+    return Result;
+}
+}
+
 int32 USPCheckCommandlet::Main(const FString& Params)
 {
     auto& Config=SPSettings(); if(!Config.Load())return 4;
-    const auto& First=Config.LocalFirst();const int32 Part=First.Slots[0];
-    const bool HasOutfits=Config.Controls.ContainsByPredicate([](const FSPControl& C){return C.Outfit();});
-    const FKey PanelKey(*SPPhysical(Config.PanelKey));
+    const bool Silent=Config.Controls.IsEmpty() && !Config.Dynamics.IsEmpty();
+    if(FParse::Param(*Params,TEXT("CheckPhysics"))){
+        const int32 Result=CheckDynamics(Config,FParse::Param(*Params,TEXT("ProbeMotion")));
+        if(Result || !Silent)return Result;
+    }else if(Config.Controls.IsEmpty())return 3;
     USkeletalMesh* Mesh=LoadObject<USkeletalMesh>(nullptr,*(Config.Mesh+TEXT(".")+FPackageName::GetShortName(Config.Mesh)));
-    const FString PanelPath=Config.Widget+TEXT(".WBP_Cloak_C");
+    const FString PanelPath=Config.Widget+(Silent?TEXT(".WBP_SPMotion_C"):TEXT(".WBP_Cloak_C"));
     SP_REQUIRE(Mesh,"skeletal mesh loads independently");
     SP_REQUIRE(!FindObject<UClass>(nullptr,*PanelPath),"loading the mesh does not preload the panel");
     auto* Host=Cast<UAnimBlueprintGeneratedClass>(Mesh->GetPostProcessAnimBlueprint().Get());
@@ -97,7 +266,6 @@ int32 USPCheckCommandlet::Main(const FString& Params)
     AActor* Owner=W->SpawnActor<APawn>();
     auto* Target=NewObject<USkeletalMeshComponent>(Owner);
     Target->SetSkeletalMeshAsset(Mesh);
-    SP_REQUIRE(Target->GetMaterialIndex(*First.FirstSlot)==Part && Target->GetNumLODs()==(TestFive?Config.LODs:1),"first control slot and component LOD count");
     if (!FSlateApplication::IsInitialized()) {
         FSlateApplication::Create();
     }
@@ -114,6 +282,163 @@ int32 USPCheckCommandlet::Main(const FString& Params)
     Target->SetAnimationMode(EAnimationMode::AnimationSingleNode);
     Owner->SetRootComponent(Target);
     Target->RegisterComponent();Target->SetLastRenderTime(W->GetTimeSeconds());
+    Owner->SetActorHiddenInGame(false);Target->SetVisibility(true);Target->SetHiddenInGame(false);
+    auto* Anim=Target->GetPostProcessInstance();
+    SP_REQUIRE(Anim && Anim->GetClass()==Host,"registered mesh instantiated post process");
+    auto* ViewProp=FindFProperty<FObjectPropertyBase>(Host,TEXT("SPView"));
+    SP_REQUIRE(ViewProp,"host has panel field");
+    auto View=[&](){return Cast<UUserWidget>(ViewProp->GetObjectPropertyValue_InContainer(Anim));};
+    auto Update=[&](){Target->TickAnimation(1.f/60.f,false);Target->RefreshBoneTransforms();};
+    // An isolated commandlet has no frame pump. Drive streaming and latent
+    // completion here, never in the generated runtime Blueprints.
+    auto PumpWidget=[&](){
+        for(int i=0;i<48 && !View();++i){
+            Update();
+            if(!View()){
+                FlushAsyncLoading();
+                W->GetLatentActionManager().BeginFrame();
+                W->GetLatentActionManager().ProcessLatentActions(nullptr,1.f/60.f);
+            }
+        }
+    };
+    auto CleanupWorld=[&](){
+        Target->UnregisterComponent();
+        Player->ViewportClient=nullptr;
+        Context.GameViewport=nullptr;
+        PC->Player=nullptr;
+        Player->PlayerController=nullptr;
+        GEngine->DestroyWorldContext(W);
+        W->DestroyWorld(false);
+    };
+    auto SpawnPreview=[&](AActor* Actor,USkeletalMesh* Asset,bool DisablePost){
+        auto* Component=NewObject<USkeletalMeshComponent>(Actor);
+        Component->SetDisablePostProcessBlueprint(DisablePost);
+        Component->SetSkeletalMeshAsset(Asset);
+        Component->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+        Actor->SetRootComponent(Component);
+        Component->RegisterComponent();
+        Component->SetLastRenderTime(W->GetTimeSeconds());
+        if(DisablePost)Component->SetComponentTickEnabled(false);
+        return Component;
+    };
+    // Drive the generated widget's Tick, with both real time and delta time advancing.
+    // No input or animation code on the disabled preview may wake its post process.
+    auto CheckPreviewMotion=[&](UUserWidget* Widget,UBorder* Panel)->int32{
+        auto* Sim=SpawnPreview(W->SpawnActor<APawn>(),Mesh,false);
+        auto* Frozen=SpawnPreview(W->SpawnActor<APawn>(),Mesh,false);
+        auto* Follower=SpawnPreview(W->SpawnActor<APawn>(),Mesh,false);
+        auto* NoTick=SpawnPreview(W->SpawnActor<APawn>(),Mesh,false);
+        auto* NoUpdate=SpawnPreview(W->SpawnActor<APawn>(),Mesh,false);
+        Follower->SetLeaderPoseComponent(Target);
+        // NullRHI disables OnlyTickPoseWhenRendered components on registration.
+        for(auto* M:{Sim,Frozen,Follower,NoTick,NoUpdate}){
+            M->GetOwner()->SetActorHiddenInGame(false);
+            M->SetHiddenInGame(false);M->SetVisibility(true);
+            M->VisibilityBasedAnimTickOption=EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+            M->SetComponentTickEnabled(M!=NoTick);
+        }
+        Frozen->bPauseAnims=true;
+        NoUpdate->bNoSkeletonUpdate=true;
+        for(auto* M:{Frozen,Follower,NoTick,NoUpdate})M->SetDisablePostProcessBlueprint(true);
+        constexpr float Dt=1.f/60.f;
+        auto Advance=[&](){
+            W->RealTimeSeconds+=Dt;
+            Target->SetLastRenderTime(W->GetTimeSeconds());
+            Sim->SetLastRenderTime(W->GetTimeSeconds());
+            Widget->Tick(FGeometry(),Dt);
+        };
+        auto Protected=[&](){
+            return Frozen->bPauseAnims && Frozen->GetDisablePostProcessBlueprint() &&
+                Follower->GetDisablePostProcessBlueprint() && NoUpdate->bNoSkeletonUpdate &&
+                NoUpdate->GetDisablePostProcessBlueprint() && NoTick->GetDisablePostProcessBlueprint() &&
+                !NoTick->IsComponentTickEnabled();
+        };
+        SP_REQUIRE(Host->GetPathName()==Config.Host+TEXT(".ABP_CloakHost_C") &&
+            Sim->GetPostProcessInstance() && Sim->GetPostProcessInstance()->GetClass()==Host &&
+            Sim->IsVisible() && !Sim->GetOwner()->IsHidden() && Sim->IsComponentTickEnabled(),
+            "visible ticking preview uses the exact generated host");
+        for(int32 Attempt=1;Attempt<=3;++Attempt){
+            Sim->SetDisablePostProcessBlueprint(true);
+            SP_REQUIRE(Sim->GetDisablePostProcessBlueprint() && !Sim->ShouldEvaluatePostProcessInstance(),
+                "same preview starts with disabled post-processing");
+            int32 Wait=0;
+            while(Wait<132 && Sim->GetDisablePostProcessBlueprint()){
+                Advance();++Wait;
+            }
+            UE_LOG(LogTemp,Display,TEXT("SP_PREVIEW attempt=%d frames=%d disabled=%d tick=%d"),
+                Attempt,Wait,Sim->GetDisablePostProcessBlueprint(),Sim->IsComponentTickEnabled());
+            SP_REQUIRE(!Sim->GetDisablePostProcessBlueprint() && Sim->ShouldEvaluatePostProcessInstance() &&
+                Sim->GetPostProcessInstance() && Sim->GetPostProcessInstance()->GetClass()==Host,
+                "automatic post-process recovery on the same component");
+            if(Attempt>1)SP_REQUIRE(Wait>1,"a repeated disable does not trigger a reset every frame");
+            SP_REQUIRE(Protected(),"paused, follower, no-update and non-ticking previews remain disabled");
+        }
+        const auto& Ref=Mesh->GetRefSkeleton();
+        const int32 Probe=Ref.FindBoneIndex(Config.Dynamics[0].Bones[0]);
+        SP_REQUIRE(Probe!=INDEX_NONE,"preview probe uses the authored root");
+        double MaxChange=0,MaxOffset=0;
+        FQuat Initial=FQuat::Identity;
+        for(int K=0;K<60;++K){
+            const double Phase=K*UE_PI/12.;
+            Sim->SetWorldLocation(FVector(7.*FMath::Sin(Phase),4.*(1.-FMath::Cos(Phase)),0.));
+            Advance();
+            Sim->TickAnimation(Dt,false);Sim->RefreshBoneTransforms();
+            const auto Local=Sim->GetBoneSpaceTransformsView();
+            if(!Local.IsValidIndex(Probe)||Local[Probe].ContainsNaN()||!Local[Probe].GetRotation().IsNormalized())return 1;
+            if(!K)Initial=Local[Probe].GetRotation();
+            MaxChange=FMath::Max(MaxChange,Local[Probe].GetRotation().AngularDistance(Initial));
+            MaxOffset=FMath::Max(MaxOffset,FVector::Dist(Local[Probe].GetTranslation(),Ref.GetRefBonePose()[Probe].GetTranslation()));
+        }
+        UE_LOG(LogTemp,Display,TEXT("SP_PREVIEW frames=60 head_deg=%f max_anchor_cm=%f bone=%s"),
+            FMath::RadiansToDegrees(MaxChange),MaxOffset,*Ref.GetBoneName(Probe).ToString());
+        if(!Silent || FParse::Param(*Params,TEXT("ProbeMotion")))SP_REQUIRE(MaxChange>0.001 && MaxOffset<0.05,"restored preview actually simulates with attached head");
+        SP_REQUIRE(Protected() && Anim==Target->GetPostProcessInstance() && !Target->GetDisablePostProcessBlueprint() &&
+            View()==Widget && Widget->IsInViewport() && Overlay->GetChildren()->Num()==1 &&
+            !PC->bShowMouseCursor && (!Panel || !Panel->IsVisible()),"live owner and input preserved during preview recovery");
+        Follower->SetLeaderPoseComponent(nullptr);
+        for(auto* M:{Sim,Frozen,Follower,NoTick,NoUpdate}){
+            auto* Actor=M->GetOwner();M->UnregisterComponent();Actor->Destroy();
+        }
+        W->RealTimeSeconds+=2.1;
+        for(int K=0;K<18;++K)Widget->Tick(FGeometry(),Dt);
+        return 0;
+    };
+    if(Silent){
+        const int32 Result=[&]()->int32{
+            Update();
+            SP_REQUIRE(!View(),"motion widget waits for the async class request");
+            PumpWidget();
+            auto* Widget=View();
+            SP_REQUIRE(Widget && Widget->GetClass()->GetPathName()==PanelPath &&
+                Widget->IsInViewport() && Widget->GetOwningPlayer()==PC && Overlay->GetChildren()->Num()==1,
+                "SPView bootstrapped one WBP_SPMotion without a key");
+            auto* Root=Cast<UCanvasPanel>(Widget->GetRootWidget());
+            SP_REQUIRE(Root && Root->GetChildrenCount()==0 && Root->GetVisibility()==ESlateVisibility::HitTestInvisible &&
+                Widget->GetVisibility()==ESlateVisibility::HitTestInvisible && !Widget->TakeWidget()->SupportsKeyboardFocus(),
+                "silent widget has an empty input-transparent canvas and cannot take keyboard focus");
+            SP_REQUIRE(!PC->bShowMouseCursor && !PC->IsMoveInputIgnored() && !PC->IsLookInputIgnored(),
+                "motion bootstrap leaves gameplay input alone");
+            if(CheckPreviewMotion(Widget,nullptr))return 1;
+            for(bool Down:{true,false}){
+                SimInput->SetTestKey(EKeys::F8,Down);
+                Update();Widget->Tick(FGeometry(),1.f/60.f);
+                SP_REQUIRE(PC->IsInputKeyDown(EKeys::F8)==Down && !PC->bShowMouseCursor &&
+                    !PC->IsMoveInputIgnored() && !PC->IsLookInputIgnored() &&
+                    View()==Widget && Widget->IsInViewport() && Overlay->GetChildren()->Num()==1 &&
+                    Root->GetChildrenCount()==0 && Widget->GetVisibility()==ESlateVisibility::HitTestInvisible,
+                    "F8 passes through without opening a panel or changing input");
+            }
+            return 0;
+        }();
+        if(auto* Widget=View())Widget->RemoveFromParent();
+        CleanupWorld();
+        if(!Result)UE_LOG(LogTemp,Display,TEXT("SP_MOTION_SILENT DONE"));
+        return Result;
+    }
+    const auto& First=Config.LocalFirst();const int32 Part=First.Slots[0];
+    const bool HasOutfits=Config.Controls.ContainsByPredicate([](const FSPControl& C){return C.Outfit();});
+    const FKey PanelKey(*SPPhysical(Config.PanelKey));
+    SP_REQUIRE(Target->GetMaterialIndex(*First.FirstSlot)==Part && Target->GetNumLODs()==(TestFive?Config.LODs:1),"first control slot and component LOD count");
     // This preview already exists when the first widget is opened. It never ticks again.
     auto* StillOwner=W->SpawnActor<APawn>();
     auto* Still=NewObject<USkeletalMeshComponent>(StillOwner);
@@ -129,12 +454,6 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         SP_REQUIRE(Source,"toggle has original material");StillMat=Still->CreateDynamicMaterialInstance(Source->Value);
         SP_REQUIRE(StillMat && !Still->IsMaterialSectionShown(Part,0),"pre-existing preview disabled, custom section masked");
     }
-    auto* Anim=Target->GetPostProcessInstance();
-    SP_REQUIRE(Anim && Anim->GetClass()==Host,"registered mesh instantiated post process");
-    auto* ViewProp=FindFProperty<FObjectPropertyBase>(Host,TEXT("SPView"));
-    SP_REQUIRE(ViewProp,"host has panel field");
-    auto View=[&](){return Cast<UUserWidget>(ViewProp->GetObjectPropertyValue_InContainer(Anim));};
-    auto Update=[&](){Target->TickAnimation(1.f/60.f,false);Target->RefreshBoneTransforms();};
     // The editor stand-in for the native graph forwards its input too. Exercise
     // both paths, including the additional linked graph on body meshes.
     auto CheckBindings=[&]()->int{
@@ -148,7 +467,7 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         Pose[Root].AddToTranslation(FVector(7.0,3.0,1.0));
         const FTransform Input=Pose[Root];
         SP_REQUIRE(Pose.GetNumBones()>1,"test pose has a non-root bone");
-        const FCompactPoseBoneIndex Child(Pose.GetNumBones()/2);
+        const FCompactPoseBoneIndex Child(Config.Dynamics.IsEmpty()?Pose.GetNumBones()/2:1);
         Pose[Child].AddToTranslation(FVector(0.6,-2.0,1.2));
         const FTransform ChildInput=Pose[Child];
         FBlendedHeapCurve Curve;
@@ -156,7 +475,11 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         UE::Anim::FHeapAttributeContainer Attributes;
         TArray<FTransform> BoneTransforms;
         FVector RootTranslation=FVector::ZeroVector;
+        // The manual pose injection occurs after RefreshBoneTransforms cleared
+        // the proxy's skeleton/component pointers. Re-enter the UE evaluation scope.
+        Anim->PreEvaluateAnimation();
         Target->EvaluatePostProcessMeshInstance(BoneTransforms,Pose,Curve,Mesh,RootTranslation,Attributes);
+        Anim->PostEvaluateAnimation();
         SP_REQUIRE(Pose[Root].Equals(Input) && Pose[Child].Equals(ChildInput),"non-reference root and child transforms survive post process");
         const auto& Route=Config.Routes[Config.Local];
         for(int32 Index=0;Index<Route.Materials.Num();++Index){
@@ -173,16 +496,7 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         const bool DefaultShown=!Rule.Value.ContainsByPredicate([](const auto& T){return T.Value>0;});
         SP_REQUIRE(Target->IsMaterialSectionShown(Rule.Key,0)==DefaultShown,"default section selection before first panel tick");
     }
-    // An isolated commandlet has no frame pump. Drive streaming and latent
-    // completion here, never in the generated runtime Blueprints.
-    for(int i=0;i<48 && !View();++i){
-        Update();
-        if(!View()){
-            FlushAsyncLoading();
-            W->GetLatentActionManager().BeginFrame();
-            W->GetLatentActionManager().ProcessLatentActions(nullptr,1.f/60.f);
-        }
-    }
+    PumpWidget();
     UClass* PanelClass=FindObject<UClass>(nullptr,*PanelPath);
     SP_REQUIRE(PanelClass && View() && View()->GetClass()==PanelClass,"soft panel request completed and mounted the expected widget");
     {
@@ -205,6 +519,25 @@ int32 USPCheckCommandlet::Main(const FString& Params)
     UTextBlock* State=Cast<UTextBlock>(UI->GetWidgetFromName(First.Status));
     SP_REQUIRE(Toggle && Close && Border && State,"controls");
     SP_REQUIRE(Toggle->OnClicked.IsBound() && Close->OnClicked.IsBound(),"clicks bound");
+    auto* Art=Cast<UImage>(UI->GetWidgetFromName(TEXT("SPPanelBackground")));
+    SP_REQUIRE(Config.Background.IsEmpty()?!Art:(Art && !Art->GetBrush().GetResourceObject() && !Art->IsVisible()),"art is optional and unloaded before F8");
+    auto* Deck=Cast<UWidgetSwitcher>(UI->GetWidgetFromName(TEXT("SPPages")));
+    const int32 Pages=Config.Pages();
+    SP_REQUIRE(Pages==1?(!Deck && !UI->GetWidgetFromName(Config.PageKey(false,0))):
+        (Deck && Deck->GetNumWidgets()==Pages && Deck->GetActiveWidgetIndex()==0),"one page per ten controls, no single-page navigation");
+    for(int32 P=0;P<Pages;++P){
+        auto* Grid=Cast<UVerticalBox>(UI->GetWidgetFromName(FName(*FString::Printf(TEXT("SPList_%d"),P))));
+        const int32 Start=P*FSPSettings::PerPage;
+        const int32 Num=FMath::Min(FSPSettings::PerPage,Config.Controls.Num()-Start);
+        SP_REQUIRE(Grid && Grid->GetChildrenCount()==(Num+1)/2,"grid row count matches actual controls");
+        for(int32 J=0;J<Num;++J){
+            auto* Btn=Cast<UButton>(UI->GetWidgetFromName(Config.Controls[Start+J].Button));
+            SP_REQUIRE(Btn && Btn->GetParent() && Btn->GetParent()->GetParent()==Grid->GetChildAt(J/2) &&
+                Btn->GetStyle().Normal.TintColor.GetSpecifiedColor().A==0.f && Btn->OnClicked.IsBound(),"transparent button in correct row with click handler");
+        }
+    }
+    bool TestedArt=!Art;
+    bool TestedPaging=!Deck;
     auto SetMods=[&](const FString& Key,bool Down){
         SimInput->SetTestKey(EKeys::LeftAlt,Down && SPHasMod(Key,TEXT("Alt")));
         SimInput->SetTestKey(EKeys::LeftControl,Down && SPHasMod(Key,TEXT("Ctrl")));
@@ -215,36 +548,108 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         KeyInput(First.Key,false);KeyInput(Config.PanelKey,false);
         if(F7)KeyInput(First.Key,true);if(F8)KeyInput(Config.PanelKey,true);
         UI->Tick(FGeometry(),1.f/60.f);
+        if(Border->IsVisible() && Art && !TestedArt){
+            for(int32 Pass=0;Pass<16 && !Art->GetBrush().GetResourceObject();++Pass){
+                FlushAsyncLoading();
+                W->GetLatentActionManager().BeginFrame();
+                W->GetLatentActionManager().ProcessLatentActions(nullptr,1.f/60.f);
+            }
+            auto* Texture=Cast<UTexture2D>(Art->GetBrush().GetResourceObject());
+            UI->ForceLayoutPrepass();
+            TestedArt=Texture && Texture->GetPathName()==Config.Background &&
+                Art->GetVisibility()==ESlateVisibility::HitTestInvisible &&
+                FMath::IsNearlyEqual(Art->GetColorAndOpacity().A,Config.ImageOpacity) &&
+                Border->GetDesiredSize().X<500 && Border->GetDesiredSize().Y<600;
+            UE_LOG(LogTemp,Display,TEXT("SP_ART loaded=%d, size=%s, source=%s"),TestedArt,*Border->GetDesiredSize().ToString(),*GetPathNameSafe(Texture));
+        }
+        if(Border->IsVisible() && Deck && !TestedPaging){
+            TestedPaging=true;
+            for(bool Forward:{true,false})for(int32 J=0;J<Pages;++J){
+                const int32 Page=Deck->GetActiveWidgetIndex();
+                auto* Btn=Cast<UButton>(UI->GetWidgetFromName(Config.PageKey(Forward,Page)));
+                if(!Btn || !Btn->OnClicked.IsBound()){TestedPaging=false;break;}
+                Btn->OnClicked.Broadcast();
+                if(Deck->GetActiveWidgetIndex()!=(Page+(Forward?1:Pages-1))%Pages){TestedPaging=false;break;}
+            }
+            TestedPaging=TestedPaging && Deck->GetActiveWidgetIndex()==0;
+        }
         UE_LOG(LogTemp,Display,TEXT("SP_VERIFY F7=%d F8=%d UI=%d cursor=%d section9=%d label=%s"),F7,F8,Border->IsVisible(),PC->bShowMouseCursor,Target->IsMaterialSectionShown(Part,0),*State->GetText().ToString());
     };
 
 
     const bool Cold=FParse::Param(*Params,TEXT("ReadBack"));
     auto* DiskError=FindFProperty<FBoolProperty>(PanelClass,TEXT("bSPWriteError"));
-    auto SpawnPreview=[&](AActor* Actor,USkeletalMesh* Asset,bool DisablePost){
-        auto* Component=NewObject<USkeletalMeshComponent>(Actor);
-        Component->SetDisablePostProcessBlueprint(DisablePost);
-        Component->SetSkeletalMeshAsset(Asset);
-        Component->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-        Actor->SetRootComponent(Component);
-        Component->RegisterComponent();
-        Component->SetLastRenderTime(W->GetTimeSeconds());
-        if(DisablePost)Component->SetComponentTickEnabled(false);
-        return Component;
-    };
     auto TickPanel=[&](){UI->Tick(FGeometry(),1.f/60.f);};
     auto Finish=[&](){
-        Target->UnregisterComponent();
-        Player->ViewportClient=nullptr;
-        Context.GameViewport=nullptr;
+        SP_REQUIRE(TestedPaging,"page navigation forward and back, including wraparound");
+        SP_REQUIRE(TestedArt,"optional background resolves on first open without intercepting input or resizing the panel");
         TestWidget.Reset();
-        PC->Player=nullptr;
-        Player->PlayerController=nullptr;
-        GEngine->DestroyWorldContext(W);
-        W->DestroyWorld(false);
+        CleanupWorld();
         UE_LOG(LogTemp,Display,TEXT("SP_VERIFY DONE"));
         return 0;
     };
+    if(!Config.Dynamics.IsEmpty() && !Cold && FParse::Param(*Params,TEXT("CheckPreviewMotion")) && !Params.Contains(TEXT("PassiveMesh="))){
+        if(CheckPreviewMotion(UI,Border))return 1;
+    }
+    int32 PaletteRoute=Config.Local;
+    auto* PaletteTarget=Target;
+    auto* PaletteStill=Still;
+    FString OtherPath;
+    if(FParse::Value(*Params,TEXT("PassiveMesh="),OtherPath)){
+        PaletteRoute=Config.Routes.IndexOfByPredicate([&](const auto& R){return R.Peers.Contains(OtherPath);});
+        SP_REQUIRE(Config.Routes.IsValidIndex(PaletteRoute) && Config.Routes[PaletteRoute].HostClass.IsEmpty(),"passive route belongs to the panel");
+        auto* Hair=LoadObject<USkeletalMesh>(nullptr,*(OtherPath+TEXT(".")+FPackageName::GetShortName(OtherPath)));
+        SP_REQUIRE(Hair && Hair!=Mesh && !Hair->GetPostProcessAnimBlueprint().Get(),"passive mesh keeps its native empty post process");
+        PaletteTarget=NewObject<USkeletalMeshComponent>(Owner);
+        PaletteTarget->SetupAttachment(Target);
+        PaletteTarget->SetSkeletalMeshAsset(Hair);
+        PaletteTarget->RegisterComponent();
+        PaletteTarget->SetLastRenderTime(W->GetTimeSeconds());
+        auto* ProxyOwner=W->SpawnActor<AActor>();
+        PaletteStill=SpawnPreview(ProxyOwner,Hair,true);
+        PaletteStill->SetLastRenderTime(-100.f);
+        SP_REQUIRE(!PaletteTarget->GetPostProcessInstance() && !PaletteStill->GetPostProcessInstance(),"both palette components have no host");
+        W->RealTimeSeconds+=2.1;
+        for(int I=0;I<48;++I){
+            W->RealTimeSeconds+=1./60.;
+            TickPanel();
+        }
+        SP_REQUIRE(View()==UI && !Border->IsVisible() && !PC->bShowMouseCursor &&
+            Overlay->GetChildren()->Num()==1 && TargetProp->GetObjectPropertyValue_InContainer(UI)==Target,
+            "only the body owns the collapsed widget and cursor before any input");
+        TArray<bool> BodyState;
+        for(int I=0;I<Target->GetNumMaterials();++I)BodyState.Add(Target->IsMaterialSectionShown(I,0));
+        #include "CheckPalette.inl"
+        for(int I=0;I<BodyState.Num();++I)SP_REQUIRE(Target->IsMaterialSectionShown(I,0)==BodyState[I],"hair color leaves body mask intact");
+        Step(false,true);Step(false,false);
+        SP_REQUIRE(Border->IsVisible() && Overlay->GetChildren()->Num()==1,"one body panel opens with passive palette");
+        Close->OnClicked.Broadcast();TickPanel();
+        Target->SetVisibility(false);Still->SetVisibility(false);
+        PaletteTarget->SetLastRenderTime(W->GetTimeSeconds());
+        for(int I=0;I<4;++I)TickPanel();
+        SP_REQUIRE(!TargetProp->GetObjectPropertyValue_InContainer(UI) && !Border->IsVisible() && !PC->bShowMouseCursor,
+                   "a passive mesh cannot take over input when the body disappears");
+        for(int I=0;I<420;++I)W->SpawnActor<AActor>();
+        KeyInput(Config.PanelKey,true);
+        for(int K=0;K<36;++K){
+            TickPanel();
+            if(Border->IsVisible() || PC->bShowMouseCursor || TargetProp->GetObjectPropertyValue_InContainer(UI))return 1;
+        }
+        SP_REQUIRE(!Border->IsVisible() && !PC->bShowMouseCursor,"pressing F8 while only hair remains never opens the panel");
+        Target->SetVisibility(true);
+        Target->SetLastRenderTime(W->GetTimeSeconds());
+        for(int K=0;K<36;++K)TickPanel();
+        SP_REQUIRE(!Border->IsVisible() && !PC->bShowMouseCursor && TargetProp->GetObjectPropertyValue_InContainer(UI)==Target,
+                   "holding absent F8 through body return cannot reopen the panel");
+        KeyInput(Config.PanelKey,false);TickPanel();
+        KeyInput(Config.PanelKey,true);TickPanel();KeyInput(Config.PanelKey,false);TickPanel();
+        SP_REQUIRE(Border->IsVisible() && PC->bShowMouseCursor,"fresh F8 opens normally on the returned body");
+        Target->SetVisibility(false);TickPanel();
+        SP_REQUIRE(!Border->IsVisible() && !PC->bShowMouseCursor,"body departure closes an open panel immediately");
+        PaletteStill->UnregisterComponent();ProxyOwner->Destroy();PaletteTarget->UnregisterComponent();
+        UI->RemoveFromParent();Still->UnregisterComponent();StillOwner->Destroy();
+        return Finish();
+    }
     if(HasOutfits){
         #include "CheckOutfits.inl"
         #include "CheckPalette.inl"
@@ -617,7 +1022,14 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         StageUI->Tick(FGeometry(),1.f/60.f);
         SP_REQUIRE(!StageBorder->IsVisible() && !PC->bShowMouseCursor && StageUI->IsInViewport(),"pending handoff hides panel and restores cursor");
         for(int i=0;i<5 && StageUI->IsInViewport();++i)StageUI->Tick(FGeometry(),1.f/60.f);
-        SP_REQUIRE(StageUI->IsInViewport() && StageBorder->IsVisible() && TargetProp->GetObjectPropertyValue_InContainer(StageUI)==NewBody && !NewBody->IsMaterialSectionShown(Part,0),"handoff to late ordinary preview preserves OFF");
+        // Losing the owner while the search is pending consumes the old F8 input.
+        SP_REQUIRE(StageUI->IsInViewport() && !StageBorder->IsVisible() && !PC->bShowMouseCursor &&
+            TargetProp->GetObjectPropertyValue_InContainer(StageUI)==NewBody && !NewBody->IsMaterialSectionShown(Part,0),
+            "handoff after a gap preserves OFF and requires fresh F8");
+        KeyInput(Config.PanelKey,true);StageUI->Tick(FGeometry(),1.f/60.f);
+        KeyInput(Config.PanelKey,false);StageUI->Tick(FGeometry(),1.f/60.f);
+        SP_REQUIRE(StageBorder->IsVisible() && PC->bShowMouseCursor && !NewBody->IsMaterialSectionShown(Part,0),
+            "fresh F8 opens on new ordinary preview with OFF state preserved");
         NewOwner->SetActorHiddenInGame(true);Target->SetVisibility(false);
         for(int i=0;i<220 && StageUI->IsInViewport();++i)StageUI->Tick(FGeometry(),1.f/60.f);
         NewOwner->Destroy();

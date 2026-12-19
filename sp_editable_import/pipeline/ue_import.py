@@ -25,7 +25,7 @@ def new(path,typ,factory):
     return asset
 def save(obj):
     require(assets.save_loaded_asset(obj,False),"cannot save "+obj.get_name())
-def main():
+def import_mesh():
     pkg=plan['package']
     require(pkg.startswith('/Game/ArtRes/CharRes/Hero/'+plan['character']+'/'),'bad package')
     name=pkg.rsplit('/',1)[-1]
@@ -127,6 +127,11 @@ def main():
     result['test']=[before,hidden,restored]
     log("show_material_section "+str(result["test"]))
     require(all(before) and hidden==[True]*k+[False] and all(restored),"visibility mismatch")
+def main():
+    if not plan.get('texture_only'):
+        import_mesh()
+    else:
+        require(plan['textures'],'empty texture batch')
     result['textures']=[]
     for spec in plan['textures']:
         folder,leaf=spec['package'].rsplit('/',1)
@@ -136,9 +141,12 @@ def main():
         tools.import_asset_tasks([task]);tex=get(spec['package'])
         require(isinstance(tex,u.Texture2D),'Texture2D import failed '+leaf)
         compression=u.TextureCompressionSettings.TC_NORMALMAP if spec['pixel_format']=='PF_BC5' else u.TextureCompressionSettings.TC_BC7
-        setp(tex,compression_settings=compression,srgb=spec['srgb'],never_stream=False,flip_green_channel=False)
+        resident=spec.get('never_stream',False)
+        setp(tex,compression_settings=compression,srgb=spec['srgb'],never_stream=resident,flip_green_channel=False)
+        require(tex.get_editor_property('never_stream')==resident,'Unexpected NeverStream setting '+leaf)
+        if resident:log('NeverStream ON '+spec['package'])
         require(tex.get_editor_property('srgb')==spec['srgb'] and tex.get_editor_property('compression_settings')==compression,'Texture import settings mismatch '+leaf)
-        save(tex);result['textures'].append(dict(path=tex.get_path_name(),compression=str(compression),srgb=spec['srgb']))
+        save(tex);result['textures'].append(dict(path=tex.get_path_name(),compression=str(compression),srgb=spec['srgb'],never_stream=resident))
     result['pass']=True
 try:
     main()

@@ -1,5 +1,11 @@
 #include "SPSettings.h"
-#include "Components/ScrollBox.h"
+#include "Components/WidgetSwitcher.h"
+#include "Components/Image.h"
+#include "Components/ScaleBox.h"
+#include "Components/Overlay.h"
+#include "Components/OverlaySlot.h"
+#include "K2Node_CallFunction.h"
+#include "K2Node_VariableGet.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
@@ -33,10 +39,11 @@
 #include "WidgetBlueprint.h"
 
 void SPAddPanelLogic(UWidgetBlueprint* Blueprint);
+void SPAddMotionLogic(UWidgetBlueprint* Blueprint);
 
 namespace
 {
-const FName PanelAssetName(TEXT("WBP_Cloak"));
+
 const FName CloseButtonName(TEXT("ClosePanel"));
 const FName CloseRequestName(TEXT("bCloseRequested"));
 
@@ -45,10 +52,10 @@ const FLinearColor Muted = FLinearColor::FromSRGBColor(FColor(163, 184, 202));
 const FLinearColor Mint = FLinearColor::FromSRGBColor(FColor(142, 228, 219));
 const FLinearColor Frame = FLinearColor::FromSRGBColor(FColor(61, 81, 102));
 const FLinearColor PanelFill = FLinearColor::FromSRGBColor(FColor(18, 24, 37, 248));
-const FLinearColor ControlFill = FLinearColor::FromSRGBColor(FColor(32, 43, 62));
-const FLinearColor ControlHover = FLinearColor::FromSRGBColor(FColor(47, 70, 94));
-const FLinearColor ControlPressed = FLinearColor::FromSRGBColor(FColor(29, 53, 80));
-const FLinearColor BadgeFill = FLinearColor::FromSRGBColor(FColor(26, 59, 68));
+const FLinearColor ControlFill = FLinearColor::Transparent;
+const FLinearColor ControlEdge = FLinearColor(0.69f,0.85f,0.91f,0.33f);
+const FLinearColor ControlHover = FLinearColor(0.20f,0.69f,0.68f,0.16f);
+const FLinearColor ControlPressed = FLinearColor(0.03f,0.12f,0.16f,0.40f);
 
 UTextBlock* MakeText(UWidgetTree& Tree, FName Name, const TCHAR* Text, float Size,
     const FLinearColor& Color, FName Typeface, int32 LetterSpacing = 0)
@@ -58,9 +65,16 @@ UTextBlock* MakeText(UWidgetTree& Tree, FName Name, const TCHAR* Text, float Siz
     Font.Size = Size;
     Font.TypefaceFontName = Typeface;
     Font.LetterSpacing = LetterSpacing;
+    if(!SPSettings().Background.IsEmpty()){
+        Font.OutlineSettings.OutlineSize=1;
+        Font.OutlineSettings.OutlineColor=FLinearColor(0.004f,0.008f,0.016f,0.92f);
+        Label->SetShadowColorAndOpacity(FLinearColor(0,0,0,0.60f));
+        Label->SetShadowOffset(FVector2D(0,1));
+    }
     Label->SetFont(Font);
     Label->SetText(FText::AsCultureInvariant(FString(Text)));
-    Label->SetColorAndOpacity(FSlateColor(Color));
+    const auto Ink=SPSettings().Background.IsEmpty()?Color:FMath::Lerp(Color,FLinearColor::White,0.21f);
+    Label->SetColorAndOpacity(FSlateColor(Ink));
     Label->SetVisibility(ESlateVisibility::HitTestInvisible);
     return Label;
 }
@@ -69,10 +83,10 @@ UButton* MakeButton(UWidgetTree& Tree, FName Name, const FLinearColor& Normal)
 {
     UButton* Button = Tree.ConstructWidget<UButton>(UButton::StaticClass(), Name);
     FButtonStyle Style;
-    Style.SetNormal(FSlateRoundedBoxBrush(Normal, 7.0f, Frame, 1.0f));
+    Style.SetNormal(FSlateRoundedBoxBrush(Normal, 7.0f, ControlEdge, 1.0f));
     Style.SetHovered(FSlateRoundedBoxBrush(ControlHover, 7.0f, Mint, 1.0f));
     Style.SetPressed(FSlateRoundedBoxBrush(ControlPressed, 7.0f, Frame, 1.0f));
-    Style.SetDisabled(FSlateRoundedBoxBrush(Normal, 7.0f, Frame, 1.0f));
+    Style.SetDisabled(FSlateRoundedBoxBrush(Normal, 7.0f, ControlEdge, 1.0f));
     Style.SetNormalPadding(FMargin(0.0f));
     Style.SetPressedPadding(FMargin(0.0f));
     Button->SetStyle(Style);
@@ -112,7 +126,31 @@ void BuildWidgetTree(UWidgetTree& Tree)
 
     USizeBox* PanelWidth = Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(), TEXT("CloakPanelWidth"));
     PanelWidth->SetWidthOverride(458.0f);
-    Panel->SetContent(PanelWidth);
+    if(SPSettings().Background.IsEmpty()){
+        Panel->SetContent(PanelWidth);
+    }else{
+        // Only the foreground determines desired size. Scale/crop after Slate
+        // assigns the final panel rectangle, including when the viewport changes.
+        Panel->SetPadding(FMargin(1.f));
+        auto* Layers=Tree.ConstructWidget<UOverlay>(UOverlay::StaticClass(),TEXT("SPPanelLayers"));
+        Panel->SetContent(Layers);
+        auto* Back=Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(),TEXT("SPArtArea"));
+        Back->SetWidthOverride(0.f);Back->SetHeightOverride(0.f);
+        Back->SetVisibility(ESlateVisibility::HitTestInvisible);
+        Back->SetClipping(EWidgetClipping::ClipToBounds);
+        auto* BackSlot=Layers->AddChildToOverlay(Back);
+        BackSlot->SetHorizontalAlignment(HAlign_Fill);BackSlot->SetVerticalAlignment(VAlign_Fill);
+        auto* Fit=Tree.ConstructWidget<UScaleBox>(UScaleBox::StaticClass(),TEXT("SPArtFit"));
+        Fit->SetStretch(EStretch::ScaleToFill);Back->SetContent(Fit);
+        auto* Art=Tree.ConstructWidget<UImage>(UImage::StaticClass(),TEXT("SPPanelBackground"));
+        Art->bIsVariable=true;
+        Art->SetVisibility(ESlateVisibility::Collapsed);
+        Art->SetOpacity(SPSettings().ImageOpacity);
+        Fit->SetContent(Art);
+        auto* Front=Layers->AddChildToOverlay(PanelWidth);
+        Front->SetHorizontalAlignment(HAlign_Fill);Front->SetVerticalAlignment(VAlign_Fill);
+        Front->SetPadding(FMargin(13.f));
+    }
     UVerticalBox* Layout = Tree.ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("CloakPanelLayout"));
     PanelWidth->SetContent(Layout);
 
@@ -133,7 +171,7 @@ void BuildWidgetTree(UWidgetTree& Tree)
     CloseSize->SetWidthOverride(30.0f);
     CloseSize->SetHeightOverride(29.0f);
     Header->AddChildToHorizontalBox(CloseSize);
-    UButton* CloseButton = MakeButton(Tree, CloseButtonName, PanelFill);
+    UButton* CloseButton = MakeButton(Tree, CloseButtonName, ControlFill);
     CloseSize->SetContent(CloseButton);
     UButtonSlot* CloseSlot = CastChecked<UButtonSlot>(CloseButton->SetContent(
         MakeText(Tree, TEXT("CloseLabel"), TEXT("X"), 12.0f, Ivory, Bold)));
@@ -141,15 +179,47 @@ void BuildWidgetTree(UWidgetTree& Tree)
     CloseSlot->SetHorizontalAlignment(HAlign_Center);
     CloseSlot->SetVerticalAlignment(VAlign_Center);
 
-    USizeBox* ListSize=Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(),TEXT("ListSize"));
-    ListSize->SetMaxDesiredHeight(330.f);
-    Layout->AddChildToVerticalBox(ListSize);
-    UScrollBox* List=Tree.ConstructWidget<UScrollBox>(UScrollBox::StaticClass(),TEXT("PartList"));
-    ListSize->SetContent(List); List->SetScrollBarVisibility(ESlateVisibility::Collapsed);
+    const auto& Config=SPSettings();
+    const auto& Controls=Config.Controls;
+    const int32 Count=Config.Pages();
+    UWidgetSwitcher* Deck=nullptr;
+    if(Count>1){
+        Deck=Tree.ConstructWidget<UWidgetSwitcher>(UWidgetSwitcher::StaticClass(),TEXT("SPPages"));
+        Deck->bIsVariable=true;
+        Layout->AddChildToVerticalBox(Deck);
+    }
+    UVerticalBox* List=nullptr;
     UHorizontalBox* Row=nullptr;
-    const auto& Controls=SPSettings().Controls;
     for(int32 I=0;I<Controls.Num();++I){
         const auto& C=Controls[I];
+        if(I%FSPSettings::PerPage==0){
+            const int32 P=I/FSPSettings::PerPage;
+            List=Tree.ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(),FName(*FString::Printf(TEXT("SPList_%d"),P)));
+            if(Deck){
+                auto* Page=Tree.ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(),FName(*FString::Printf(TEXT("SPPage_%d"),P)));
+                Deck->AddChild(Page);
+                auto* Grid=Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(),FName(*FString::Printf(TEXT("SPGrid_%d"),P)));
+                Grid->SetHeightOverride(330.f);
+                Grid->SetContent(List); Page->AddChildToVerticalBox(Grid);
+                auto* Nav=Tree.ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(),FName(*FString::Printf(TEXT("SPNav_%d"),P)));
+                Page->AddChildToVerticalBox(Nav)->SetPadding(FMargin(0,11,0,0));
+                auto Arrow=[&](bool Next){
+                    const FName Key=Config.PageKey(Next,P);
+                    auto* Btn=MakeButton(Tree,Key,ControlFill);
+                    const FName Label(*(Key.ToString()+TEXT("_Label")));
+                    Btn->SetContent(MakeText(Tree,Label,Next?TEXT("NEXT   >"):TEXT("<   PREV"),11.f,Ivory,Bold,65));
+                    auto* Box=Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(),FName(*(Key.ToString()+TEXT("_Size"))));
+                    Box->SetWidthOverride(112.f);Box->SetHeightOverride(28.f);Box->SetContent(Btn);
+                    Nav->AddChildToHorizontalBox(Box);
+                };
+                Arrow(false);
+                auto* Counter=MakeText(Tree,FName(*FString::Printf(TEXT("SPPageCount_%d"),P)),*FString::Printf(TEXT("%02d   /   %02d"),P+1,Count),12.f,Mint,Bold,90);
+                auto* Middle=Nav->AddChildToHorizontalBox(Counter);
+                Middle->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+                Middle->SetHorizontalAlignment(HAlign_Center);Middle->SetVerticalAlignment(VAlign_Center);
+                Arrow(true);
+            }else Layout->AddChildToVerticalBox(List);
+        }
         const auto Name=[I](const TCHAR* Base){return FName(*FString::Printf(TEXT("%s_%d"),Base,I));};
         if(I%2==0){Row=Tree.ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(),Name(TEXT("Group")));List->AddChild(Row);}
         USizeBox* Box=Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(),Name(TEXT("Card")));
@@ -169,10 +239,15 @@ void BuildWidgetTree(UWidgetTree& Tree)
         Stack->AddChildToVerticalBox(Caption);
         Stack->AddChildToVerticalBox(MakeText(Tree,Name(TEXT("Shortcut")),*C.Key,10.f,Muted,Bold,55))->SetPadding(FMargin(0,2,0,0));
         auto* Badge=Tree.ConstructWidget<UBorder>(UBorder::StaticClass(),Name(TEXT("Badge")));
-        Badge->SetBrush(FSlateRoundedBoxBrush(BadgeFill,6.f,Frame,1.f));Badge->SetPadding(FMargin(8,4));
+        Badge->SetBrush(FSlateRoundedBoxBrush(FLinearColor::Transparent,6.f,ControlEdge,1.f));Badge->SetPadding(FMargin(8,4));
         Badge->SetVisibility(ESlateVisibility::HitTestInvisible);
         auto* StatusLabel=MakeText(Tree,C.Status,C.Indexed()?*C.Badge(0):TEXT("ON"),11.f,C.Indexed()?FLinearColor::FromSRGBColor(FColor(255,202,137)):Mint,Bold,45);StatusLabel->bIsVariable=true;
         Badge->SetContent(StatusLabel);Line->AddChildToHorizontalBox(Badge)->SetVerticalAlignment(VAlign_Center);
+        if(I==Controls.Num()-1 && I%2==0 && Count>1){
+            auto* Blank=Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(),TEXT("SPEmptyCell"));
+            auto* Slot=Row->AddChildToHorizontalBox(Blank);
+            Slot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));Slot->SetPadding(FMargin(5,10,0,0));
+        }
     }
     auto* Stats=MakeText(Tree,TEXT("SPMetrics"),TEXT(""),11.f,Mint,Regular,45);
     Stats->bIsVariable=true;
@@ -216,6 +291,23 @@ bool AddClickRequest(UWidgetBlueprint& Blueprint, UEdGraph& Graph, FName ButtonN
     return Value->DefaultValue == (ValueOn?TEXT("true"):TEXT("false"));
 }
 
+bool AddPageChange(UWidgetBlueprint& BP,UEdGraph& Graph,FName Name,int32 Index,int32 Y)
+{
+    const auto* Field=FindFProperty<FObjectProperty>(BP.SkeletonGeneratedClass,Name);
+    const auto* Signal=FindFProperty<FMulticastDelegateProperty>(UButton::StaticClass(),TEXT("OnClicked"));
+    if(!Field || !Signal)return false;
+    auto* Event=FEdGraphSchemaAction_K2NewNode::SpawnNode<UK2Node_ComponentBoundEvent>(&Graph,FVector2D(-760,Y),
+        EK2NewNodeFlags::None,[&](auto* N){ N->InitializeComponentBoundEventParams(Field,Signal); });
+    const auto* Schema=GetDefault<UEdGraphSchema_K2>();
+    auto* Deck=Schema->SpawnVariableGetNode(FVector2D(-550,Y+100),&Graph,TEXT("SPPages"),nullptr);
+    auto* Change=FEdGraphSchemaAction_K2NewNode::SpawnNode<UK2Node_CallFunction>(&Graph,FVector2D(-290,Y),
+        EK2NewNodeFlags::None,[](auto* N){ N->SetFromFunction(UWidgetSwitcher::StaticClass()->FindFunctionByName(TEXT("SetActiveWidgetIndex"))); });
+    if(!Event || !Deck || !Change)return false;
+    Schema->TrySetDefaultValue(*Change->FindPinChecked(TEXT("Index")),FString::FromInt(Index));
+    return Schema->TryCreateConnection(Event->FindPinChecked(UEdGraphSchema_K2::PN_Then),Change->GetExecPin()) &&
+           Schema->TryCreateConnection(Deck->FindPinChecked(TEXT("SPPages"),EGPD_Output),Change->FindPinChecked(UEdGraphSchema_K2::PN_Self));
+}
+
 bool CompilePanel(UWidgetBlueprint& Blueprint)
 {
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Blueprint);
@@ -226,6 +318,8 @@ bool CompilePanel(UWidgetBlueprint& Blueprint)
 
 UClass* SPBuildPanel()
 {
+    const bool Silent=SPSettings().Controls.IsEmpty();
+    const FName PanelAssetName(*FPackageName::GetShortName(SPSettings().Widget));
     const TCHAR* PanelPackagePath=*SPSettings().Widget;
     const FString Filename = FPackageName::LongPackageNameToFilename(PanelPackagePath, FPackageName::GetAssetPackageExtension());
     if (IFileManager::Get().FileExists(*Filename))
@@ -257,25 +351,42 @@ UClass* SPBuildPanel()
     {
         Graph->RemoveNode(Node);
     }
-    BuildWidgetTree(*Blueprint->WidgetTree);
+    if(Silent){
+        // Keep Slate ticks, but never provide a drawable or interactive child.
+        UCanvasPanel* Root=Blueprint->WidgetTree->ConstructWidget<UCanvasPanel>(UCanvasPanel::StaticClass(),TEXT("SPMotionRoot"));
+        Root->SetVisibility(ESlateVisibility::HitTestInvisible);
+        Blueprint->WidgetTree->RootWidget=Root;
+        if(!CompilePanel(*Blueprint))return nullptr;
+        SPAddMotionLogic(Blueprint);
+    }else{
+        BuildWidgetTree(*Blueprint->WidgetTree);
 
-    FEdGraphPinType BooleanType;
-    BooleanType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
-    FEdGraphPinType NumberType;NumberType.PinCategory=UEdGraphSchema_K2::PC_Int;
-    for(const auto& C:SPSettings().Controls)
-        if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Request,BooleanType,TEXT("false"))||
-           !FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Hidden,C.Indexed()?NumberType:BooleanType,C.Indexed()?TEXT("0"):TEXT("false")))return nullptr;
-    if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,TEXT("bIsMovingPanel"),BooleanType,TEXT("false")) ||
-       !FBlueprintEditorUtils::AddMemberVariable(Blueprint,CloseRequestName,BooleanType,TEXT("false")) || !CompilePanel(*Blueprint))return nullptr;
-    int32 RowY=0;
-    for(const auto& C:SPSettings().Controls){
-        if(!AddClickRequest(*Blueprint,*Graph,C.Button,C.Request,RowY))return nullptr;
-        RowY+=180;
+        FEdGraphPinType BooleanType;
+        BooleanType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
+        FEdGraphPinType NumberType;NumberType.PinCategory=UEdGraphSchema_K2::PC_Int;
+        for(const auto& C:SPSettings().Controls)
+            if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Request,BooleanType,TEXT("false"))||
+               !FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Hidden,C.Indexed()?NumberType:BooleanType,C.Indexed()?TEXT("0"):TEXT("false")))return nullptr;
+        if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,TEXT("bIsMovingPanel"),BooleanType,TEXT("false")) ||
+           !FBlueprintEditorUtils::AddMemberVariable(Blueprint,CloseRequestName,BooleanType,TEXT("false")) || !CompilePanel(*Blueprint))return nullptr;
+        int32 RowY=0;
+        for(const auto& C:SPSettings().Controls){
+            if(!AddClickRequest(*Blueprint,*Graph,C.Button,C.Request,RowY))return nullptr;
+            RowY+=180;
+        }
+        if(!AddClickRequest(*Blueprint,*Graph,CloseButtonName,CloseRequestName,-180.f) ||
+           !AddClickRequest(*Blueprint,*Graph,TEXT("SPDragBar"),TEXT("bIsMovingPanel"),-360.f,TEXT("OnPressed")) ||
+           !AddClickRequest(*Blueprint,*Graph,TEXT("SPDragBar"),TEXT("bIsMovingPanel"),-540.f,TEXT("OnReleased"),false))return nullptr;
+        const int32 Pages=SPSettings().Pages();
+        if(Pages>1)for(int32 Page=0;Page<Pages;++Page){
+            for(bool Next:{false,true}){
+                const int32 Destination=(Page+(Next?1:Pages-1))%Pages;
+                if(!AddPageChange(*Blueprint,*Graph,SPSettings().PageKey(Next,Page),Destination,RowY))return nullptr;
+                RowY+=225;
+            }
+        }
+        SPAddPanelLogic(Blueprint);
     }
-    if(!AddClickRequest(*Blueprint,*Graph,CloseButtonName,CloseRequestName,-180.f) ||
-       !AddClickRequest(*Blueprint,*Graph,TEXT("SPDragBar"),TEXT("bIsMovingPanel"),-360.f,TEXT("OnPressed")) ||
-       !AddClickRequest(*Blueprint,*Graph,TEXT("SPDragBar"),TEXT("bIsMovingPanel"),-540.f,TEXT("OnReleased"),false))return nullptr;
-    SPAddPanelLogic(Blueprint);
     if (!CompilePanel(*Blueprint) ||
         !Blueprint->GeneratedClass->IsFunctionImplementedInScript(GET_FUNCTION_NAME_CHECKED(UUserWidget, Tick)) ||
         Blueprint->GeneratedClass->GetDefaultObject<UUserWidget>()->GetDesiredTickFrequency() != EWidgetTickFrequency::Auto)

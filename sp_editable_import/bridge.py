@@ -430,11 +430,13 @@ def audit(obj):
         report.append("顶点色层数与导入时不一致")
     if meta['bone_count']:
         rig=obj.find_armature()
-        if not rig or len(rig.data.bones)!=meta['bone_count']:
+        if not rig or len(rig.data.bones)<meta['bone_count']:
             report.append("骨骼数量或绑定异常")
         else:
             from .skin_weights import plan_weights
             try:
+                from .physics import describe
+                describe(obj,meta)
                 plan_weights(obj)
             except ValueError as exc:
                 report.append(str(exc))

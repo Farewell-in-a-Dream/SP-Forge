@@ -48,6 +48,60 @@ def local(layout,pkg,ext):
     path=Path(layout['content']).joinpath(*valid_pkg(pkg).split('/')[2:]).with_suffix(ext).resolve()
     require(path.is_relative_to(Path(layout['root'])),'引用越出当前角色目录');return path
 
+# This single replacement was tested in game with all mips resident.
+# Use a full UE path. The same filename on a different hero/skin is unrelated.
+_RESIDENT_TEXTURES = frozenset({
+    '/Game/ArtRes/CharRes/Hero/Ashley/Default/Role/Textures/T_AshleyDefault_Face01_A_D'.casefold(),
+})
+
+def texture_never_stream(package):
+    return package.casefold() in _RESIDENT_TEXTURES
+
+def assign_streaming(plans):
+    """Decide ownership once for the entire batch, before the first mesh imports all PNGs."""
+    bound=set()
+    for p in plans:
+        for c in p['controls']:
+            bound.update(pkg.casefold() for pkg in palette_packages(c))
+    for mi in {s['material'] for p in plans for s in p['slots']}:
+        if not mi.startswith('/Game/ArtRes/CharRes/Hero/'+plans[0]['character']+'/'):
+            continue
+        path=local(plans[0],mi,'.json')
+        if path.is_file():
+            records=_material_textures(path) or {}
+            bound.update(texture_package(v).casefold() for v in records.values())
+    for p in plans:
+        for spec in p['textures']:
+            pkg=spec['package']
+            if texture_never_stream(pkg) or pkg.casefold() not in bound:
+                spec['never_stream']=True
+
+def texture_only_plan(paths):
+    """Validate exact selections. No mesh metadata, glob expansion or writes to the character folder."""
+    require(paths,'请选择解包目录里的 PNG')
+    files=[Path(path).resolve(strict=True) for path in paths]
+    root=next((p for p in files[0].parents if tuple(n.casefold() for n in p.parts[-6:-1])==SUFFIX),None)
+    require(root,'请选择 Hero/角色名 下 Textures 里的 PNG')
+    root=hero_root(root)
+    layout=dict(root=str(root),content=str(root.parents[3]),character=root.name)
+    packages=set()
+    for f in files:
+        require(f.is_file() and f.suffix.casefold()=='.png' and f.is_relative_to(root) and
+                'textures' in (n.casefold() for n in f.relative_to(root).parts[:-1]),
+                '只能选择同一角色 Textures 下的 PNG')
+        packages.add(valid_pkg('/Game/'+f.relative_to(layout['content']).with_suffix('').as_posix()))
+    require(len({k.casefold() for k in packages})==len(files),'贴图路径重复或大小写冲突')
+    rows=texture_refs(layout,[],bound_only=True,required=packages)
+    require(set(rows)==packages,'贴图清单与选择不一致')
+    ready=[];skipped=[]
+    for row in rows.values():
+        if row.get('skip'):skipped.append(row)
+        else:
+            row['never_stream']=True
+            ready.append(row)
+    require(ready,'选中的贴图均小于 256×256 像素总数，未生成空包')
+    return dict(**layout,textures=ready,skipped=skipped)
+
 def texture_format(png,kind):
     # UE PNG exports discard platform compression metadata. Prefer an explicit
     # FModel Texture2D property export when supplied alongside the image.
@@ -179,7 +233,6 @@ def control_groups(rows, panel_key):
             a,b=len(first['images']),len(c['images'])
             require(a==b,f'配色键 {key} 档数不同（含原图） · {describe(first)} {a} 档 / {describe(c)} {b} 档')
         group.append(c)
-    require(len(groups)<=32,'合并后的面板最多支持 32 组切换')
     return groups
 
 def job_control_groups(plans):
@@ -195,7 +248,6 @@ def job_control_groups(plans):
             if key in owner:
                 raise ValueError(f'不同网格不能共用热键 {key} · {owner[key]}（{title(groups[key][0])}） / {mesh}（{title(rows[0])}）')
             owner[key]=mesh;groups[key]=rows
-    require(len(groups)<=32,'合并后的面板最多支持 32 组切换')
     return groups
 
 def palette_packages(control):
@@ -239,6 +291,21 @@ def include_colors(plans):
     require(len(rows)==len({k.lower() for k in rows}),'贴图包名大小写冲突')
     for plan in plans:plan['textures']=[]
     plans[0]['textures']=list(rows.values())
+    if rows:assign_streaming(plans)
+
+def extra_textures(plans):
+    # Keep the body dependency set stable when auxiliary maps are added.
+    main=set()
+    for p in plans:
+        if p.get('hair_profile'):continue
+        for c in p['controls']:
+            main.update(path.casefold() for path in palette_packages(c))
+        for mi in {s['material'] for s in p['slots']}:
+            if not mi.startswith('/Game/ArtRes/CharRes/Hero/'+p['character']+'/'):continue
+            path=local(p,mi,'.json')
+            if path.is_file():
+                main.update(texture_package(x).casefold() for x in (_material_textures(path) or {}).values())
+    return {t['package'] for p in plans for t in p['textures'] if t['package'].casefold() not in main}
 
 def texture_changes(meta,mode,skipped=None,controls=(),*,notices=None):
     required={image for c in controls for image in palette_packages(c)}
@@ -302,10 +369,10 @@ def profile(meta, *, candidate=None):
     require(1<=len(values)<=12 and all(isinstance(v,(int,float)) and math.isfinite(v) and v>0 for v in values) and all(a>b for a,b in zip(values,values[1:])),'请提供含完整 LODInfo.ScreenSize 的网格属性 JSON')
     return dict(**refs,screens=values)
 
-def rig_signature(rig):
+def rig_signature(rig,include=None):
     # Pose mode changes and weight painting are allowed. A renamed/reparented
     # bone, or a changed rest transform, invalidates the source rig contract.
-    rows=[(b.name,b.parent.name if b.parent else '',[int(round(x*10000)) for row in b.matrix_local for x in row]) for b in rig.data.bones]
+    rows=[(b.name,b.parent.name if b.parent else '',[int(round(x*10000)) for row in b.matrix_local for x in row]) for b in rig.data.bones if include is None or b.name in include]
     return hashlib.sha256(json.dumps(sorted(rows)).encode()).hexdigest()
 
 def bind(obj):

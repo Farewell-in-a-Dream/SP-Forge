@@ -50,6 +50,9 @@ def make_lod_fields(source,names,screens,matcount,cpu_access=None):
 def make_mesh(a,screens,physics,plan=None):
  old=decode(a,False);check(old['n']==1,'only one source LOD allowed');h,names,objs,e,bulk=getbody(a);h=list(h);check(len(objs)==1 and a[-4:]==bytes.fromhex('c1832a9e'),'bad object count')
  z,p=tags(e,names);new=[]
+ if plan and plan.get('physics_chains'):
+  from physics_order import append_chains
+  e=append_chains(e,p,names,plan,old['first'])
  hair=plan.get('hair_profile') if plan else None
  if hair is not None:
   check(list(screens)==hair['screens'] and physics==hair['rendering'],'hair LOD or rendering reference differs from source')
@@ -153,7 +156,11 @@ def make_mesh(a,screens,physics,plan=None):
  return result,paths
 
 def store_rows(a):
- sig,ver,cid,n=U('<IIQI',a);check(sig==0x496f436e and ver in (3,4) and 0<n<=4096,'not a local store');base=24+8*n;end=base+U('<I',a,base-4)[0];check(a[end:]==bytes(20+4*(ver==4)),'unexpected optional data')
+ sig,ver,cid,n=U('<IIQI',a);check(sig==0x496f436e and ver in (3,4) and 0<n<=4096,'not a local store');base=24+8*n;end=base+U('<I',a,base-4)[0];check(16*n<=end-base<=len(a)-base,'store size out of bounds')
+ # Keep vanilla V3 and the original V4 tail strict. Our compatibility
+ # extension is exactly eight zero bytes only at a 16-byte boundary.
+ tail=20+4*(ver==4)
+ check(a[end:]==bytes(tail) or (ver==4 and (end+tail)%16==0 and a[end:]==bytes(tail+8)),'unexpected optional data')
  rows={}
  for j in range(n):
   pos=base+16*j;cnt,off,shaders,so=U('<4I',a,pos);check(shaders==0 and (cnt==0 or pos+off+cnt*8<=end),'shader references or bad size');rows[U('<Q',a,20+j*8)[0]]=list(U('<%dQ'%cnt,a,pos+off))
@@ -169,6 +176,17 @@ def new_store(a,changes):
    struct.pack_into('<II',data,j*16,len(ids),len(data)-16*j);data+=b''.join(map(q,ids))
  result=a[:4]+u(4)+a[8:20+n*8]+u(len(data))+bytes(data)+bytes(24)
  check(store_rows(result)==rows,'store mismatch');return result
+
+def finalize_store(raw):
+ """Finalize a rebuilt SP v4 header before calculating TOC lengths and hashes."""
+ rows=store_rows(raw)
+ check(U('<I',raw,4)[0]==4 and len(raw)%8==0,'unexpected final header layout')
+ if len(raw)%16==8:
+  return raw
+ result=raw+bytes(8)
+ check(store_rows(result)==rows and len(result)%16==8,'changed store while finalizing')
+ return result
+
 
 def put_container(t,chunks,filename):
  # Retain UE's perfect hash and directory table. Only sizes and offsets change.

@@ -1,18 +1,18 @@
-# SP Forge 1.3.3 user guide for Windows
+# SP Forge 1.4.15 user guide for Windows
 
-**Game compatibility** — Direct loading from `~mods` failed in a reported test on game version 1.0.0.31. SP Forge builds and checks packages offline. It does not provide a game loader. The team preview update still needs in-game confirmation.
+**Game compatibility** — Direct loading from `~mods` failed in a reported test on game version 1.0.0.31. SP Forge builds and checks packages offline. It does not provide a game loader. Repeated team preview switching was confirmed in game with a panel. Both preview modes passed UE editor tests. The physics-only mode still needs separate in-game confirmation.
 
 SP Forge lets you edit a Silver Palace character in Blender and start a local Unreal Engine build from the same sidebar. The interface is in Simplified Chinese. The control names below are English descriptions. Use the icons, colors and menu positions to find them.
 
-[Setup](#install-and-configure) · [Control map](#find-the-controls) · [Import](#prepare-your-source-files) · [Materials](#edit-a-part) · [Outfits](#switch-between-outfits) · [Linked colors](#link-colors-within-one-mesh) · [Hair and body](#choose-what-to-package) · [Build](#build-and-check-the-result) · [Troubleshooting](#troubleshooting)
+[Setup](#install-and-configure) · [Control map](#find-the-controls) · [Import](#prepare-your-source-files) · [Materials](#assign-materials-and-control-visibility) · [Outfits](#switch-between-outfits) · [Linked colors](#link-colors-within-one-mesh) · [Physics](#add-a-physics-chain) · [Collision](#fit-collision-spheres-to-a-material) · [Hair and body](#choose-what-to-package) · [PNG only](#package-selected-pngs) · [Previews](#team-previews-and-physics) · [Build](#build-and-check-the-result) · [Troubleshooting](#troubleshooting)
 
 ## Install and configure
 
 ### For editing
 
 1. Use **Windows x64** and **Blender 5.0**. Testing used Blender 5.0.1.
-2. Download [`sp_editable_import-1.3.3.zip`](https://github.com/Hajimicat-1/SP-Forge/releases/download/v1.3.3/sp_editable_import-1.3.3.zip) from the release assets. Leave it zipped. Restart Blender after updating an existing installation.
-3. In Blender, open **Edit → Preferences → Get Extensions**. Open the menu at the upper right, choose **Install from Disk**, and select the ZIP. Enable **SP Forge** if needed.
+2. Download [`sp_editable_import-1.4.15.zip`](https://github.com/Hajimicat-1/SP-Forge/releases/download/v1.4.15/sp_editable_import-1.4.15.zip) from the release assets. Leave it zipped. Restart Blender after updating an existing installation.
+3. In Blender, open **Edit → Preferences → Get Extensions**. Open the menu at the upper right, choose **Install from Disk**, and select the ZIP. Enable **SP Forge - Silver Palace** if needed.
 4. Move the pointer over the 3D Viewport and press **N**. Open the sidebar tab beginning with **SP**. The top panel heading includes **SP Forge**.
 
 You can import and edit a compatible mesh without Unreal Engine. Bring your own exported files. The extension contains no models, textures or game data.
@@ -28,7 +28,7 @@ Install these components before the first build. You only need one SP Forge down
 | Visual Studio C++ Build Tools | Install the Desktop development with C++ workload, MSVC v143 x64/x86 tools and a Windows 10 or 11 SDK. The full Visual Studio IDE is optional. |
 
 
-Expand the **lower settings panel** in the SP sidebar. Its six fields appear in this order.
+Expand the **lower settings panel** in the SP sidebar. The optional [panel background](#hotkeys-and-colors) comes first. The six build settings follow in this order.
 
 | Position | Setting | Suggested value |
 | --- | --- | --- |
@@ -48,6 +48,7 @@ The top panel changes with the active object and editing mode. This map shows th
 ```text
 SP Forge
   [Folder icon]     Choose character folder
+  [Image icon]      Package selected PNGs without importing a mesh
   [ ] Body01        Mesh list, one checkbox per file
   [ ] Hair01
   [Import icon]     Import checked meshes
@@ -61,10 +62,14 @@ SP Forge
   [Menu 1]          Texture scope
   [Menu 2]          State variants
   [ ]               Include other selected meshes
+  [Batch menu]      Body and hair packaging, visible when checked
   [Select icon]     Select visible regular parts for this character
   [Check mark]      [Package icon]
    Check export      Build mod
   Status and output folder
+
+Physics chains      Add bones, paint weights and set up collision
+Build settings      Panel artwork, output and tool paths
 ```
 
 If you see a **plus** button under the mesh statistics instead of the build controls, press **Tab** to return to Object Mode. In Edit Mode the plus button creates a part from the selected faces.
@@ -98,7 +103,7 @@ Select the mesh in Object Mode and wait a few seconds. The refresh button, openi
 
 ## Edit a part
 
-Edit LOD0 on the imported object. Keep its armature, rest pose, bone names and hierarchy. Apply your own geometry modifiers before export. Leave the armature and SP preview modifiers in place. Keep a single armature modifier with vertex groups enabled. The build uses a temporary copy. The active shape key preview is ignored and your actual shape mix is baked. The dedicated cloak preview key is excluded on recognized relative-key profiles.
+Edit LOD0 on the imported object. Keep its armature and the names, hierarchy and rest pose of the original bones. Register any added bones as [physics chains](#add-a-physics-chain). Apply your own geometry modifiers before export. Leave the armature and SP preview modifiers in place. Keep a single armature modifier with vertex groups enabled. The build uses a temporary copy. The active shape key preview is ignored and your actual shape mix is baked. The dedicated cloak preview key is excluded on recognized relative-key profiles.
 
 ### Skin weights
 
@@ -108,42 +113,51 @@ If no influence survives on a vertex, SP Forge interpolates along polygon edges,
 
 Look at `weights.source` in `verified.json` for the numbers of dropped influences, affected vertices, normalized vertices, interpolated vertices and nearest-vertex transfers. Automatic mapping can also produce `weights.mapped`. The cooked check verifies section-local bone indices and sums of 255 for 8-bit weights or 65,535 for 16-bit weights. Test motion in game. Intentional small influences are also removed, and a distant or overlapping piece may follow an unexpected bone.
 
-Use the node icon to open the **character graph**. Each mesh has a separate frame. Blue nodes represent Blender materials, green nodes represent original material instances, and amber nodes are switches. Keep all connections inside the same mesh frame.
+### Assign materials and control visibility
 
-| Desired behavior | Connection |
-| --- | --- |
-| Follow the original slot, with no hotkey | Blue material → green instance |
-| Give a part its own visibility key | Blue material → amber switch → green instance |
-| Hide several parts together | Connect the custom materials to one switch leading to their shared instance. |
+Use the node icon to open the **character graph**. Each mesh has a separate frame. Blue nodes represent Blender materials, green nodes represent original material instances and amber nodes are switches. Keep all wires inside one frame. Locked original slots retain their native bindings.
 
-To create a part, enter Edit Mode, select faces from one material slot and click the **plus** button. Name the part. Clear the checkbox in that dialog for a direct connection, or keep it checked to insert a switch. You can also assign a new Blender material by hand, return to Object Mode and connect its node.
+To create a custom part, enter Edit Mode, select faces from one slot and click the **plus** button. Name the part. The checkbox adds a visibility switch. Clear it if you want to group the part later. Both choices keep the original material assignment. You can also assign a new Blender material by hand and connect its node in Object Mode.
 
-Direct links keep the material separate in Blender. Outside a material group, those faces follow the original slot used to split the part. If several slots share the same material instance and the source is ambiguous, select the original slot in the blue material node and check the export plan. A grouped part gets a separate section so its outfit can hide it. They follow the game's visibility rules for that slot. A direct link and a switched part can share the same target. Leave a new material disconnected only if it has no faces.
+Each custom material has two outputs. Follow the socket colors on the blue material node.
+
+| Output | Where to connect it | Result |
+| --- | --- | --- |
+| Green material assignment | Directly to one original material instance | Required for every custom material with faces. Several parts can use the same instance. |
+| Purple visibility control | Leave open | Faces follow the original slot's visibility and parameters. |
+| Purple visibility control | A switch | One input toggles on and off. Multiple inputs cycle from top to bottom, then all off. |
+| Purple visibility control | A material group, then a switch | The group shows its members together. Each member can use a different instance. |
+
+Keep the green wire in place when you add a switch or group. Only parts under a switch get independent sections. For a direct assignment with several possible original slots, choose the intended slot on the blue node. Check the export plan before building.
+
+**Upgrading an older graph** — Save a copy of your project first. Sync converts older switch-to-instance paths to direct assignments where the target is clear. Review the purple inputs. If several parts should toggle together, wrap them in one group and feed that group into a single switch input.
 
 ### Switch between outfits
 
-Start with the body mesh frame. Leave any always-visible skin connected directly to its original instance, outside the outfit groups. Work on custom materials only. The original locked slots keep their native bindings.
+Leave always-visible skin outside both outfits. Give each custom material its green assignment first.
 
-1. For outfit A, connect each optional part through a small visibility switch to its own green material instance. Connect fixed pieces of that outfit straight to their instances. The parts can use different instances.
-2. Select the small switches and any fixed custom materials for A. Click **Add Material Group** in the graph header, beside the switch button. Name the new group **Day**. Keep every material connection in place. The extra group output carries membership. Select a switch or its material once to avoid duplicate membership.
-3. Repeat for outfit B and name it **Evening**. Keep both groups inside the same mesh frame.
-4. Put Day above Evening, select both group nodes and click **Insert Switch**. It becomes a master switch. Set its caption and a free combination, for example `Ctrl+7`. Leave its material output unconnected.
-5. Run the export check. The first input on the master switch is the default. The shortcut connects selected groups from top to bottom, then left to right. With manual wiring, the order of the input sockets determines the cycle.
+1. Select the jacket material and click **Insert Switch**. Give it `Ctrl+1`. Select that switch and the fixed Day pieces, then click **Add Material Group**. Name it **Day**. Select the switch only once, leaving its input material out of the selection.
+2. Repeat for **Evening**, with a belt switch on `Ctrl+2`. Keep both groups in the body frame.
+3. Place Day above Evening, select both groups and click **Insert Switch**. Give the new switch `Ctrl+7`. Leave its purple output open. Check that Day feeds its first input.
+4. Run the export check. With no saved choice, Day appears first. Each press of `Ctrl+7` advances one step.
 
-| Control | Day selected | Evening selected |
-| --- | --- | --- |
-| `Ctrl+7` on the master | Switch to Evening | Switch to Day |
-| `Ctrl+1` on a Day jacket | Toggle jacket | Disabled |
-| `Ctrl+2` on an Evening belt | Disabled | Toggle belt |
-| Ungrouped skin | Visible under the original slot rules | Visible under the original slot rules |
+| Current choice | `Ctrl+7` selects | Jacket key | Belt key |
+| --- | --- | --- | --- |
+| Day | Evening | Toggle | Disabled |
+| Evening | All off | Disabled | Toggle |
+| All off | Day | Disabled | Disabled |
 
-A master can cycle through more than two groups. For nested variations, create a second master for two accessory groups and connect its group output to Day. Switching outfits preserves each child setting. Inactive controls are disabled, including keyboard shortcuts. The panel displays the current group name and position. Saving restores the choice and child settings on the next load. Renaming or reordering groups can reset the saved choice.
+All off hides just the branches of this switch. Switching outfits preserves each child's choice. A switch can mix groups, individual materials and other switches. For example, put a scarf and a collar on two inputs of a child switch and connect its output to Day. Within Day, that child cycles through scarf, collar and neither.
 
-A group needs at least one part with faces. A master needs at least two distinct groups. Keep each child in one branch. Check for empty groups, muted links, circular paths or small switches spanning different outfits if export stops.
+For unconnected selections the graph uses top-to-bottom order, then left to right. Wrapping existing siblings follows their parent socket order. After wiring, input order determines the cycle. Keep each purple output connected to at most one parent and each input to one child. Remove empty branches, muted links and cycles. Renaming or reordering choices may reset saved selections.
 
 ### Hotkeys and colors
 
-The default panel key is **F8**. The default switch key is **F7**. Give each independent control a unique combination. You can add Alt, Ctrl or Shift. Number-row keys and numpad keys are distinct. The shared panel supports up to 32 controls across the character. A build with no switches or palettes needs no panel.
+Press **F8** to open or close the panel. A new switch starts with the first available shortcut, beginning with **F7**. Give independent controls unique keys. You can add Alt, Ctrl or Shift. Number-row keys and numpad keys are distinct.
+
+The panel shows up to ten buttons per page. With more than ten, use the previous and next buttons to wrap between pages. The export check counts shared color buttons once. Drag the top strip to move the panel. Saved choices and position return on the next load.
+
+For a custom background, expand **Build settings**, choose a PNG or JPEG and adjust opacity. Keep the image outside the character's `Textures` folders to avoid including it twice. SP Forge packages a copy up to 2,048 pixels on its longest side. The panel fills its frame with a centered crop. Clear the path or set opacity to zero to restore the default. Builds without panel controls ignore this field.
 
 For a color cycle, put alternate PNGs beside the original base color texture. On the green instance node click the plus button labeled with **PNG**, choose the images and set a key. The original is the first choice. Where the material has distinct front and back colors, selecting the original restores both. Save edited images to disk before building. Use a texture mode that includes the palette.
 
@@ -159,7 +173,34 @@ Give two or more green material instances **on the same mesh** the same complete
 
 Pressing `Alt+1` once selects blue trim and navy cloth together. Press again for gold trim and red cloth. The third press restores each original, including separate back-face textures where present. Each palette must have **the same number of choices, counting the original**. A three-choice list paired with four choices stops the build. The check names the combination, the conflicting instances and their counts. A color-only mesh also supports this feature.
 
-A body and a hair mesh may share the same panel in a joint package. Their color controls must have different shortcuts even when the lists have equal lengths. The same restriction applies to any two independent meshes. Keep the panel key, master switches and visibility keys unique. To toggle several visibility sections together, connect those materials to one small switch.
+A body and a hair mesh may share the same panel in a joint package. Their color controls must have different shortcuts even when the lists have equal lengths. The same restriction applies to any two independent meshes. Use one panel key for the character and reserve a unique shortcut for each switch. To toggle several parts together, connect their group to one switch input.
+
+## Add a physics chain
+
+For a swinging sleeve or pendant, select the imported body and expand **Physics chains** in the SP sidebar. Work on a copy of the project. These tools edit the real rig and vertex groups.
+
+1. Click **Add Physics Bone**. The new head starts at the world origin in armature Edit Mode. Use **G** and **R** to position the bone. **Append Child** extends the chain from the tip. Shift-click to set the length.
+2. Choose a native anchor bone and click **Attach Current Chain**. The root must be a direct child of that bone. Keep segments connected, with deformation enabled and the tip free. Use separate chains for separate strands. Use **Register Custom Chain** for bones you added by hand.
+3. Click **Return to Mesh**. Use the paint icon next to each segment to paint its group. A chain with no qualifying weight on a face vertex is skipped for that mesh.
+4. Start with automatic damping. It keeps the original response through four segments and increases damping progressively up to eight. Choose enhanced damping for short chains that shake, or legacy response to reproduce the 1.4.12 range. Adjust gravity, stiffness, swing limits and simulation blend, then test motion.
+5. Run the export check. Look for the anchor, first bone and segment count. Disabling physics or setting blend to zero keeps a weighted chain static.
+
+**Separated pieces** — Pieces with suffixes such as `.001` share physics group updates. Paint the active piece. New material nodes appear after rejoining. Select the pieces and select the original unnumbered body last, then press **Ctrl+J** in Object Mode. Refresh the main graph, connect any new materials and export from the original object.
+
+**Removing bones** — **Delete Last Segment** removes the last plugin-created child and discards its group weights without redistributing them. If you delete a child in armature Edit Mode, return to Object Mode and use **Sync Physics Vertex Groups** to check for leftover groups. Inspect the remaining joints. **Delete Physics Chain** transfers the chain's weights to its native anchor across meshes sharing the rig, including hidden meshes. Check the anchor before confirming. Locked groups can block cleanup.
+
+### Fit collision spheres to a material
+
+To keep a sleeve away from the torso, select the sleeve chain and expand its collision settings.
+
+1. Pick the Blender material assigned to the **torso faces**. You can also select its slot and use **Take Active Material**. An empty slot supplies no surface. No extra graph wire is needed.
+2. Leave the follow bone blank to partition triangles by native bone weights. Choose a native bone explicitly if every sphere in this record should follow that one bone.
+3. Start with four spheres and 2 mm of expansion. Click **Generate / Update Collision**, then use the eye icon to inspect the green outlines and check which bones they follow. Repeat for the other sleeve.
+4. Check the constraint count before building. Four segments and four spheres give 16 pairs. Each chain has a budget of eight spheres across all records.
+
+Fitting includes the body and its separated pieces, including hidden pieces. The result is a snapshot. Regenerate with the same material after changing geometry, shape keys, assignments or follow bones. You can adjust expansion directly. Hiding an outfit or removing its source material leaves existing spheres active. Uncheck a record to disable it or use **X** to remove it. Review legacy object records to avoid duplicate collisions.
+
+Expansion grows the fitted spheres. **Contact radius** adds thickness to the moving chain. **Simulation radius** controls inertia. These one-way sphere constraints can reduce clipping. Thin surfaces, fast motion and large gaps between proxies can still let geometry intersect.
 
 ## Choose what to package
 
@@ -169,7 +210,7 @@ In Object Mode, the first menu in the build section sets **texture scope**. Its 
 | --- | --- | --- |
 | 1 | All textures | Eligible PNGs in the character's texture folders, including files for unselected parts. Keep backups elsewhere. |
 | 2 | Changed only | Changes against the import baseline, plus images required by configured palettes. |
-| 3 | Mesh only | Geometry and any visibility switches. Use this for a first test without color options. |
+| 3 | Mesh only | Geometry, configured physics and visibility switches. Remove color cycles or select a mode that includes their images. |
 | 4 | Selected parts, default on first import in a new scene | Local PNGs referenced by the selected parts' material instance JSON files, plus configured palettes. Missing local textures keep their original game references. |
 
 Texture scope is independent of mesh selection. If two parts reference the same texture path, replacing it can affect both. Normal maps use BC5 and supported color or data textures use BC7. Width and height must be multiples of four. Ordinary PNGs with fewer than 65,536 pixels in total are skipped. A required palette image below this threshold blocks the build.
@@ -192,12 +233,30 @@ The second menu controls **State variants**. All three choices retain their orig
 
 The wide button below the batch checkbox selects all visible regular parts for the current character and turns on batch export. Review the list for unintended accessories. The graph can contain more parts than you choose to package.
 
+### Package body and hair together
+
+Select both meshes and enable batch export to reveal the body and hair menu. A warning about missing hair colors means the hair mesh was left out. Selecting a wider texture scope alone cannot add its controls.
+
+| Mode | What to expect |
+| --- | --- |
+| Automatic | For eligible Ashley builds, try one container and fall back to separate containers if the rebuilt header lacks the tested eight bytes of trailing padding. Other characters use the standard layout. |
+| Separate hair | The body and hair share a panel when configured. Hair goes into a separate `_Hair_99_P` set. Extra textures may form a third `_Tex_99_P` set. |
+| Standard combined | Force a single set without automatic fallback. If Ashley freezes in an A-pose, try Automatic or Separate hair. |
+
+In supported joint builds the body panel can drive a color-only hair mesh while preserving its native animation settings. Automatic merging for Ashley requires hair without active custom simulation and either no hair controls or a palette the body can drive. Check the finished ZIP for the actual layout.
+
+### Package selected PNGs
+
+For a texture replacement alone, configure the build settings and click the **image icon** below the character folder button. Select one or more PNGs from a single character's exported `Textures` folder and confirm to start building. No mesh import is needed. Use a distinct package name if you also build a mesh mod.
+
+The builder preserves the selected game paths and disables streaming for these images. The same size and compression rules apply. Large resident textures can increase video memory use. If every image is too small, the builder stops. Check that another active package does not replace the same textures.
+
 ## Build and check the result
 
 1. Click the **check mark** on the left. Check the mesh names, automatically added variants, direct links, switches and texture count. If you only want hair, make sure no body mesh is listed.
 2. Click the **package icon** on the right. Watch the status underneath. The first build may spend several minutes compiling local editor modules and preparing Unreal data. Leave your source files in place until the job finishes.
-3. Click the folder button below the status. On success it opens `package/`, containing the matching `.pak`, `.ucas` and `.utoc` files. The parent build directory contains the distributable ZIP and `verified.json`.
-4. Keep all three files from one build together. Avoid loading two mods that target the same package paths. The builder leaves deployment to you.
+3. Click the folder button below the status. On success it opens `package/`. Each container has a matching `.pak`, `.ucas` and `.utoc`. The parent build directory contains the distributable ZIP and `verified.json`.
+4. Keep **every set in the ZIP** together. A split build can contain six or nine files. Remove the previous build as a unit before testing a replacement. Avoid loading two mods that target the same package paths. The builder leaves deployment to you.
 
 With the output field empty, SP Forge normally uses `SP_Builds` next to the saved `.blend`, or under your Documents directory for an unsaved scene. Share the finished mod ZIP only when you have permission to distribute its contents. The build folder can contain temporary meshes, local paths and diagnostic logs.
 
@@ -210,19 +269,25 @@ For hair with effects, compare the unmodified game, a mesh-only hair export with
 ## How a build works
 
 1. Blender saves temporary copies of the selected objects and a build plan. A standalone Python 3.14 process manages the job. A background Blender process prepares FBX files from the copies.
-2. The builder creates a temporary UE project. On the first run UnrealBuildTool compiles the project and the included SP Forge C++ editor plugin. Matching modules are reused from `%LOCALAPPDATA%\SPForge\Editor`. Changing the engine path, build ID or template content selects a new cache entry.
-3. `UnrealEditor-Cmd.exe` loads the temporary project. Epic's **Python Editor Script Plugin** and **Editor Scripting Utilities** are enabled there. The import script prepares meshes and textures. SP Forge's `SPPanel` commandlet generates animation and UI assets when controls are present. With testing enabled, `SPCheck` exercises the controls and checks saved state in a fresh process where applicable.
+2. The builder creates a temporary UE project. On the first run `pipeline/editor_build.py` invokes UnrealBuildTool to compile the project and the included SP Forge C++ editor plugin locally. Matching modules are reused from `%LOCALAPPDATA%\SPForge\Editor`. Changing the engine path, build ID or template content selects a new cache entry.
+3. `UnrealEditor-Cmd.exe` loads the temporary project. Epic's **Python Editor Script Plugin** and **Editor Scripting Utilities** are enabled there. The import script prepares meshes and textures. SP Forge's `SPPanel` commandlet generates animation and UI assets for controls or active physics. `SPCheck` verifies active chains, anchors and configured collision pairs even when panel testing is off. With panel testing enabled, it also exercises controls and checks saved state in a fresh process where applicable.
 4. UE cooks the requested assets and `UnrealPak` creates the containers. The worker updates the target mesh and container layout, then reads the results back to verify sections, references, LODs, textures and hashes before publishing the local output.
 
 The editor plugin stays on the build machine. The mod ZIP contains no editor DLLs. You do not need to install a plugin in the game or copy files into the engine's plugin directory.
 
-## Team previews in 1.3.3
+## Team previews and physics
 
-A matching preview can restore saved choices even if it has no recent render timestamp. The controller keeps the panel closed during a short period with no visible input owner. It checks attached actors and applies saved sections and palettes to matching components without opening the panel. It releases the cursor on losing the active target. It stops retrying after repeated empty searches. A different world still needs its own running controller or animation host.
+Rebuild older packages to include the new preview logic. The animation host loads its widget asynchronously. A body with native post-processing keeps a reference to it. During loading, the mesh uses its default outfit selection.
 
-## Animation and loading
+| Build | Preview behavior |
+| --- | --- |
+| Switches or palettes | The panel restores saved sections and colors even while closed. With active physics it also handles preview recovery. |
+| Active physics without controls | `ABP_CloakHost` loads `WBP_SPMotion`. This invisible helper has no buttons, hotkeys, cursor capture or panel save data. |
+| No controls and no active physics | No preview helper is added. |
 
-Rebuild any older mod that uses shortcuts. The animation host now requests the panel asynchronously. A body with a native post-process animation keeps that reference. During loading, the mesh uses its default outfit selection. The panel restores saved choices when ready. The editor test checks material assignments and pose propagation before and after that transition. The final package check also verifies public object references for the skeleton, physics assets, post-process class and material instances.
+Version 1.4.15 can restore post-processing again when the game reuses the same preview component and disables it repeatedly. A short retry delay prevents continuous attempts. Allow a moment after changing screens. Recovery requires a visible, updating component with post-processing disabled. Paused components, followers, components with bone updates stopped and components with ticking disabled are left alone.
+
+Test several trips between gameplay, team preview and character view. Watch the same sleeve or accessory on each return. With a panel, also check that colors and outfit choices persist with the panel closed. The controller releases the cursor when it loses its active target and eventually stops searching an empty scene. A different Unreal world still needs a running host of its own.
 
 ## Troubleshooting
 
@@ -234,14 +299,16 @@ Rebuild any older mod that uses shortcuts. The animation host now requests the p
 | The check button fails before packaging | Confirm the UE root contains `Engine/Binaries/Win64/UnrealEditor-Cmd.exe`. Select a standalone 64-bit Python 3.14 executable. Verify that each required mesh has its matching JSON. |
 | Engine mismatch | Select the root folder of your Windows UE 5.4.4 installation. SP Forge rebuilds the editor modules when the build ID changes. |
 | First compilation fails | Read `logs/EditorBuild.console.log`. Check the C++ workload, Windows SDK, and the engine's bundled .NET and UnrealBuildTool files. Restart Blender after installing build tools. |
-| Geometry is missing or a shortcut affects the wrong part | Check the face assignment and the complete node path within the mesh frame. A direct connection follows the original slot's visibility. Verify the planned target in the export check. |
+| Geometry is missing or a shortcut affects the wrong part | Check the face assignment and the complete node path within the mesh frame. Check the green assignment separately from the purple branch. Group parts before a switch if they should appear together. Verify the planned target in the export check. |
+| A chain stays still | Check for a skipped or static chain in the export plan. Verify the anchor, painted weights, physics checkbox and nonzero blend. Rebuild and repeat the preview test. |
+| Collision follows the wrong area | Check the actual face material and follow bones. Regenerate the record and inspect its green outlines. |
 | Hair export includes body textures | Set texture scope to option 4 or 3. Option 1 scans the whole character. Existing scenes keep their previous scope. For option 4, supply the material instance JSON files. |
 | A variant fails validation | Try variant option 3. Compare the skeleton, slot order, material paths and LOD metadata before attempting automatic mapping. |
 | The build stopped | Open the build folder using the button below the status. Start with `status.txt` and the last lines of `worker.log`, then inspect the corresponding file in `logs/`. Redact personal paths before posting logs. |
 
 ## Limits and tested scope
 
-- The 1.3.3 export pipeline was checked with Blender 5.0.1, UE 5.4.4 and CPython 3.14 x64. Tests covered Ashley body and hair, grouped outfits, linked color buttons, closed-panel updates, persistence, late JSON loading and Munin body variants.
-- Ashley was the only real hair source available. Synthetic two-LOD tests covered hair without special effects, empty or missing dynamic parameters and repeated materials. Unsupported structures such as weighted hair sampling, bone-filtered regions, ambiguous derived slots, cloth or native morph targets may stop export. The body export path does not reconstruct area-weighted sampling regions.
+- Testing used Blender 5.0.1, UE 5.4.4 and CPython 3.14 x64. Both panel and physics-only previews recovered repeatedly in UE 5.4.4. Repeated switching with a panel was also confirmed in game. These results cover the tested configurations only.
+- Real hair testing used Ashley. Synthetic two-LOD tests covered hair without special effects, empty or missing dynamic parameters and repeated materials. Unsupported structures such as weighted hair sampling, bone-filtered regions, ambiguous derived slots, cloth or native morph targets may stop export. The body export path does not reconstruct area-weighted sampling regions.
 - Distant levels reuse the edited LOD0 geometry at the recorded screen-size thresholds. Complex meshes may cost more to render at a distance.
 - Container checks and editor tests do not establish in-game compatibility. Appearance, physics and controls still need testing in the intended game version.

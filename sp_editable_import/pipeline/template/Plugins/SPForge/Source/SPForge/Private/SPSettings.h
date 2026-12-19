@@ -48,13 +48,39 @@ struct FSPRoute {
     TMap<int32,TArray<TPair<FName,int32>>> Visibility;
     int32 LODs=0,Original=0,First=INDEX_NONE;
 };
+struct FSPCollider {
+    FName Driver;
+    FVector RestCenter;
+    float Radius=0.f;
+};
+struct FSPChain {
+    TArray<FSPCollider> Spheres;
+    float ContactRadius=0.f;
+    FName Parent;
+    TArray<FName> Bones;
+    TArray<float> Lengths;
+    float Damping,Stiffness,Gravity,Angle,Radius,Wind,Alpha;
+    float Decay=0.f;
+    float SolverDamping() const {
+        return 1.f-FMath::Pow(10.f,-Decay);
+    }
+};
+
 struct FSPSettings {
+    TArray<FSPChain> Dynamics;
     TArray<FSPRoute> Routes;
     int32 Local=INDEX_NONE;
     bool ReuseWidget=false;
     const FSPControl& FirstBinding(const FSPRoute& R)const{return Bindings[R.First];}
     const FSPControl& LocalFirst()const{return FirstBinding(Routes[Local]);}
     FString Mesh, Post, PanelKey, Character, Host, Widget;
+    FString Background;
+    float ImageOpacity=0.84f;
+    static constexpr int32 PerPage=10;
+    int32 Pages() const {return FMath::DivideAndRoundUp(Controls.Num(), PerPage);}
+    FName PageKey(bool Next,int32 Page) const {
+        return FName(*FString::Printf(TEXT("SP%sPage_%d"),Next?TEXT("Next"):TEXT("Prev"),Page));
+    }
     TArray<FString> Peers,SlotNames;
     bool ReuseHost=false;
     TArray<FSPControl> Controls, Bindings;
@@ -75,9 +101,68 @@ struct FSPSettings {
         FString Base=Doc->GetStringField(TEXT("namespace"));
         if(Doc->HasField(TEXT("widget_namespace")))Base=Doc->GetStringField(TEXT("widget_namespace"));
         Widget=Base+TEXT("/WBP_Cloak");
+        Background.Reset();
+        FString Image;
+        if(Doc->TryGetStringField(TEXT("panel_image"),Image)){
+            if(!Image.StartsWith(Base+TEXT("/T_SPPanel_"))||!FPackageName::IsValidLongPackageName(Image))return false;
+            Background=Image+TEXT(".")+FPackageName::GetShortName(Image);
+            ImageOpacity=FMath::Clamp(static_cast<float>(Doc->GetNumberField(TEXT("panel_opacity"))),0.f,1.f);
+        }
         ReuseHost=false;Doc->TryGetBoolField(TEXT("reuse_host"),ReuseHost);
         ReuseWidget=false;Doc->TryGetBoolField(TEXT("reuse_widget"),ReuseWidget);
+        Dynamics.Reset();
+        const TArray<TSharedPtr<FJsonValue>>* Chains=nullptr;
+        if(Doc->TryGetArrayField(TEXT("physics_chains"),Chains)){
+            TSet<FName> Added;
+            for(const auto& Value:*Chains){
+                const auto& Data=Value->AsObject();
+                if(!Data->GetBoolField(TEXT("enabled")) || Data->GetNumberField(TEXT("alpha"))<=0.)continue;
+                FSPChain& Chain=Dynamics.AddDefaulted_GetRef();
+                Chain.Parent=FName(*Data->GetStringField(TEXT("parent")));
+                for(const auto& Bone:Data->GetArrayField(TEXT("bones"))){
+                    FName Name(*Bone->AsString());
+                    if(Name.IsNone() || Added.Contains(Name))return false;
+                    Added.Add(Name);Chain.Bones.Add(Name);
+                }
+                for(const auto& Length:Data->GetArrayField(TEXT("lengths_cm"))){
+                    float L=static_cast<float>(Length->AsNumber());
+                    if(!(L>0.f) || !FMath::IsFinite(L))return false;
+                    Chain.Lengths.Add(L);
+                }
+                if(Chain.Bones.IsEmpty() || Chain.Bones.Num()!=Chain.Lengths.Num() || Chain.Parent.IsNone())return false;
+                Chain.Damping=Data->GetNumberField(TEXT("damping"));
+                Chain.Decay=Data->HasField(TEXT("damping_exponent")) ?
+                    static_cast<float>(Data->GetNumberField(TEXT("damping_exponent"))) : 0.5f+3.2f*Chain.Damping;
+                if(!FMath::IsFinite(Chain.Decay) || Chain.Decay<.5f || Chain.Decay>7.f)return false;
+                Chain.Stiffness=Data->GetNumberField(TEXT("stiffness"));
+                Chain.Gravity=Data->GetNumberField(TEXT("gravity"));
+                Chain.Angle=Data->GetNumberField(TEXT("angle"));
+                Chain.Radius=Data->GetNumberField(TEXT("radius"));
+                Chain.Wind=Data->GetNumberField(TEXT("wind"));
+                Chain.Alpha=Data->GetNumberField(TEXT("alpha"));
+                const TArray<TSharedPtr<FJsonValue>>* Contacts=nullptr;
+                if(Data->TryGetArrayField(TEXT("spheres"),Contacts)){
+                    if(Contacts->Num()>8)return false;
+                    Chain.ContactRadius=Data->GetNumberField(TEXT("contact_cm"));
+                    if(!FMath::IsFinite(Chain.ContactRadius)||Chain.ContactRadius<0.f)return false;
+                    for(const auto& Item:*Contacts){
+                        const auto& Sphere=Item->AsObject();
+                        auto& S=Chain.Spheres.AddDefaulted_GetRef();
+                        S.Driver=FName(*Sphere->GetStringField(TEXT("bone")));
+                        const auto& P=Sphere->GetArrayField(TEXT("center_cm"));
+                        if(P.Num()!=3 || S.Driver.IsNone())return false;
+                        S.RestCenter=FVector(P[0]->AsNumber(),P[1]->AsNumber(),P[2]->AsNumber());
+                        S.Radius=Sphere->GetNumberField(TEXT("radius_cm"));
+                        if(S.RestCenter.ContainsNaN()||!FMath::IsFinite(S.Radius)||S.Radius<=0.f)return false;
+                    }
+                }
+            }
+        }
         Routes.Reset();Local=INDEX_NONE;
+        if(Doc->GetArrayField(TEXT("controls")).IsEmpty()){
+            Widget=FPackageName::GetLongPackagePath(Host)+TEXT("/WBP_SPMotion");
+            return !Dynamics.IsEmpty() && Host.StartsWith(TEXT("/Game/SPForge/"));
+        }
         TArray<TSharedPtr<FJsonObject>> Specs;
         if(Doc->HasField(TEXT("routes"))){
             for(const auto& Item:Doc->GetArrayField(TEXT("routes")))Specs.Add(Item->AsObject());
@@ -98,6 +183,8 @@ struct FSPSettings {
             FString Space;
             if(!Spec->TryGetStringField(TEXT("namespace"),Space)||!Space.StartsWith(TEXT("/Game/SPForge/")))return false;
             R.HostClass=Space+TEXT("/ABP_CloakHost.ABP_CloakHost_C");
+            bool Passive=false;
+            if(Spec->TryGetBoolField(TEXT("passive_palette"),Passive) && Passive)R.HostClass.Reset();
             if(R.Peers.IsEmpty()||R.Peers.Num()>16||R.LODs<1||R.LODs>12)return false;
             if(R.Peers.Contains(Mesh)){if(Local!=INDEX_NONE)return false;Local=Routes.Num();}
             R.Original=Spec->GetIntegerField(TEXT("original_slots"));
@@ -113,12 +200,14 @@ struct FSPSettings {
             Routes.Add(MoveTemp(R));
         }
         if(Local==INDEX_NONE)return false;
+        if(Routes[Local].HostClass.IsEmpty())return false;
         const auto& Here=Routes[Local];Peers=Here.Peers;SlotNames=Here.SlotNames;Mirrors=Here.Mirrors;LODs=Here.LODs;
         for(bool Color:{false,true})for(int32 J=0;J<Specs.Num();++J)for(const auto& Item:Specs[J]->GetArrayField(TEXT("controls"))){
             const auto& Row=Item->AsObject();FSPControl C;C.Route=J;
             auto& R=Routes[J];const int32 Original=R.Original;
             C.Key=Row->GetStringField(TEXT("key"));C.Title=Row->GetStringField(TEXT("label"));
             FString Kind;Row->TryGetStringField(TEXT("kind"),Kind);
+                if(R.HostClass.IsEmpty() && Kind!=TEXT("texture"))return false;
             if((Kind==TEXT("texture"))!=Color)continue;
             if(Color){
                 if(!Row->TryGetStringArrayField(TEXT("images"),C.Images) || !C.Palette() ||
@@ -143,7 +232,8 @@ struct FSPSettings {
             if(C.Slots.IsEmpty())return false;
             if(Kind==TEXT("outfit")){
                 TSet<int32> Used;
-                for(const auto& Value:Row->GetArrayField(TEXT("choices"))){
+                const auto& Options=Row->GetArrayField(TEXT("choices"));
+                for(const auto& Value:Options){
                     const auto& Option=Value->AsObject();
                     C.ChoiceNames.Add(Option->GetStringField(TEXT("label")));
                     auto& Slots=C.Choices.AddDefaulted_GetRef();
@@ -152,7 +242,8 @@ struct FSPSettings {
                         if(!C.Slots.Contains(Slot)||Used.Contains(Slot))return false;
                         Used.Add(Slot);Slots.Add(Slot);
                     }
-                    if(Slots.IsEmpty())return false;
+                    // The last choice may hide every section controlled by this switch.
+                    if(Slots.IsEmpty() && C.Choices.Num()!=Options.Num())return false;
                 }
                 if(Used.Num()!=C.Slots.Num()||C.Count()<2)return false;
             }else if(!Color&&!Kind.IsEmpty()&&Kind!=TEXT("toggle"))return false;
@@ -202,6 +293,9 @@ struct FSPSettings {
                 const bool Overlaps=C.Slots.ContainsByPredicate([&](int Slot){return Parent.Slots.Contains(Slot);});
                 if(!Overlaps)continue;
                 if(C.Outfit() && Parent.Slots.Num()<C.Slots.Num())continue;
+                // A group containing only a nested selector can cover exactly
+                // the same slots as its child. The compiler emits parents first.
+                if(C.Outfit() && Parent.Slots.Num()==C.Slots.Num() && (&Parent > &C))continue;
                 const int32 Option=Parent.Choices.IndexOfByPredicate([&](const auto& Group){
                     return !C.Slots.ContainsByPredicate([&](int Slot){return !Group.Contains(Slot);});
                 });
@@ -216,7 +310,7 @@ struct FSPSettings {
             }
         }
         for(const auto& R:Routes)if(R.First==INDEX_NONE || R.Visibility.Num()!=R.Mirrors.Num())return false;
-        return LODs>=1&&LODs<=12&&!Controls.IsEmpty()&&Controls.Num()<=32&&Host.StartsWith(TEXT("/Game/SPForge/"));
+        return LODs>=1&&LODs<=12&&!Controls.IsEmpty()&&Host.StartsWith(TEXT("/Game/SPForge/"));
     }
 };
 inline FSPSettings& SPSettings(){static FSPSettings S;return S;}

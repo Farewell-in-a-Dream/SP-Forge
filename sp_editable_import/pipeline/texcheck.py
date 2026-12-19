@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read and validate locally built texture exports. Never write the FModel directory."""
 import struct
-from delivery import require
+from delivery import require,texture_never_stream
 
 def prepare_png(copy,spec):
+    # Resolve this again in the worker, including jobs prepared before an update.
+    require(type(spec.get('never_stream',False)) is bool,'无效的流送设置 '+copy.name)
+    spec['never_stream']=spec.get('never_stream',False) or texture_never_stream(spec['package'])
     with copy.open('rb') as f:hdr=f.read(29)
     require(hdr[:8]==b'\x89PNG\r\n\x1a\n' and hdr[12:16]==b'IHDR','无效 PNG '+copy.name)
     w,h=struct.unpack('>II',hdr[16:24]);spec['input_size']=[w,h];spec['size']=[w,h]
-    require(w*h>=256*256 and w%4==0 and h%4==0,'BC5 / BC7 需要宽高为 4 的倍数 '+copy.name)
+    require((w*h>=256*256 or spec.get('format_source')=='panel') and w%4==0 and h%4==0,'BC5 / BC7 需要宽高为 4 的倍数 '+copy.name)
 
 # UE 5.4 BulkData.h and IoChunkId.h. Our cooked Texture2D has one export,
 # one bulk-map entry per mip, and separate address spaces for .ubulk and .uptnl.
@@ -73,6 +76,10 @@ def verify_texture(chunks,export_id,spec):
     require(len(objs)==1 and objs[0][0]==pkg.rsplit('/',1)[1],'贴图名称不符 '+pkg)
     require(e[j:j+16]==bytes.fromhex('00000000 05000500 01000000 01000000'),'未识别的 UE 贴图布局 '+pkg)
     idx,number=struct.unpack_from('<II',e,j+16);w,h,layers,length=struct.unpack_from('<4I',e,j+48)
+    end_name,end_number=struct.unpack_from('<II',e,len(e)-8)
+    skip,=struct.unpack_from('<q',e,j+24)
+    require(j+24+skip==len(e)-8 and end_name<len(names) and names[end_name]=='None' and end_number==0,
+            '贴图平台数据结束位置异常 '+pkg)
     fmt=names[idx];require(number==0 and layers==1 and length==7 and e[j+64:j+71]==fmt.encode('ascii')+b'\0','贴图平台数据损坏 '+pkg)
     compression=names[struct.unpack('<II',props['CompressionSettings'][-1])[0]]
     # UTexture defaults SRGB to true. BoolTrue is bit 0x10 of the property tag in UE5.4.
@@ -81,6 +88,17 @@ def verify_texture(chunks,export_id,spec):
     require(compression==('TC_Normalmap' if fmt=='PF_BC5' else 'TC_BC7'),'压缩设置回读异常 '+pkg)
     require(fmt in ('PF_BC5','PF_BC7'), '未支持的贴图格式 '+fmt)
     mips = _verify_mips(a,table,header[6],e,j+71,w,h,sizes,pkg)
+    resident=spec.get('never_stream',False) or texture_never_stream(pkg)
+    if resident:
+        flag=props.get('NeverStream')
+        require(flag and flag[2]==0 and flag[3]==['BoolProperty'] and flag[4]&0x10,
+                '成品未禁用纹理流送 '+pkg)
+        require(mips['top_mip_storage']=='inline' and not any(sizes.values()) and
+                not any(k[:8]==export_id[:8] and k[-1] in (2,3) for k in chunks),
+                '常驻贴图仍引用外部数据块 '+pkg)
+        if (w & (w-1))==0 and (h & (h-1))==0:
+            require(mips['mip_count']==max(w,h).bit_length(),'常驻贴图分级不全 '+pkg)
+        mips['never_stream']=True
     return dict(package=pkg,pixel_format=fmt,srgb=srgb,compression=compression,size=[w,h],
                 input_size=spec['input_size'],source=spec['format_source'],sha256=spec['sha256'],
                 bulk_bytes=sizes['bulk'],optional_bulk_bytes=sizes['optional'],

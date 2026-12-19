@@ -1,4 +1,6 @@
 #include "SPSettings.h"
+#include "Components/Image.h"
+#include "K2Node_LoadAsset.h"
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "K2Node_ClassDynamicCast.h"
@@ -169,6 +171,33 @@ public:
     UEdGraphPin* Invoke(UEdGraphPin* Start,FName Name,int X,int Y){
         auto* N=NewObject<UK2Node_CallFunction>(Graph);N->FunctionReference.SetSelfMember(Name);FinishNode(N,X,Y);return Run(Start,N);
     }
+    void LoadBackground(UEdGraphPin* Start, const FString& Path)
+    {
+        // Kept off the animation host and widget defaults. The first open schedules a
+        // single request. Only the widget's own image brush retains the texture.
+        auto* First=Branch(Start,Get(TEXT("bSPArtRequested"),22,-32),23,-31);
+        auto* Mark=Set(First->GetElsePin(),TEXT("bSPArtRequested"),24,-31,nullptr,TEXT("true"));
+        auto* Make=Call(UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftObjectPath"),23,-28);
+        Default(Make,TEXT("PathString"),*Path);
+        auto* Soft=Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftObjPathToSoftObjRef"),24,-28);
+        Link(Make->GetReturnValuePin(),Soft->FindPinChecked(TEXT("SoftObjectPath")));
+        auto* Request=NewObject<UK2Node_LoadAsset>(Graph);
+        FinishNode(Request,25,-31);
+        Link(Mark,Request->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+        Link(Soft->GetReturnValuePin(),Request->FindPinChecked(TEXT("Asset"),EGPD_Input));
+        auto* Cast=AsMesh(Request->FindPinChecked(UEdGraphSchema_K2::PN_Completed,EGPD_Output),
+            Request->FindPinChecked(TEXT("Object"),EGPD_Output),26,-31,UTexture2D::StaticClass());
+        auto* Attached=Branch(Cast->GetValidCastPin(),Call(UUserWidget::StaticClass(),TEXT("IsInViewport"),26,-29)->GetReturnValuePin(),27,-31);
+        auto* Img=Get(TEXT("SPPanelBackground"),28,-28);
+        auto* Alive=Branch(Attached->GetThenPin(),Valid(Img,28,-29),29,-31);
+        auto* Apply=Call(UImage::StaticClass(),TEXT("SetBrushFromTexture"),30,-31,Img);
+        Link(Cast->GetCastResultPin(),Apply->FindPinChecked(TEXT("Texture")));
+        Default(Apply,TEXT("bMatchSize"),TEXT("true"));
+        auto* Reveal=Call(UWidget::StaticClass(),TEXT("SetVisibility"),31,-31,Img);
+        Default(Reveal,TEXT("InVisibility"),TEXT("HitTestInvisible"));
+        Run(Run(Alive->GetThenPin(),Apply),Reveal);
+    }
+
     UEdGraphPin* Get(FName Name, int32 Col, int32 Row)
     {
         UK2Node_VariableGet* Node = NewObject<UK2Node_VariableGet>(Graph);
@@ -441,6 +470,7 @@ void AddTick(FPanelGraph& G)
     UEdGraphPin* Tick = G.Event(TEXT("Tick"), 0);
     auto* Geometry=G.Call(USlateBlueprintLibrary::StaticClass(),TEXT("GetLocalSize"),-21,2);
     G.Link(Tick->GetOwningNode()->FindPinChecked(TEXT("MyGeometry")),Geometry->FindPinChecked(TEXT("Geometry")));
+    if(HasMotion())Tick=MotionTick(G,Tick);
     Tick=G.Set(Tick,TEXT("SPLocalSize"),-20,0,Geometry->GetReturnValuePin());
     // Give a team rebuild a short, bounded gap with no input owner. Do not
     // run a full world search every tick while no recently rendered peer exists.
@@ -481,18 +511,18 @@ void AddTick(FPanelGraph& G)
     auto* Cleared=G.Set(Rebind->GetElsePin(),TargetMesh,-4,-1);
     ClearPartSearch(G,Cleared,-3,-1);
     auto* Waiting=G.Branch(Early->GetThenPinGivenIndex(1),G.Array(TEXT("Array_IsNotEmpty"),Pending,-3,6)->GetReturnValuePin(),-2,6);
-    // Keep the original key press through a deferred scan, without showing UI or grabbing the cursor.
+    // Never queue F8 during a scan. A held key is consumed until released.
     auto* PC=G.Call(UWidget::StaticClass(),TEXT("GetOwningPlayer"),-3,8)->GetReturnValuePin();
     auto* Offscreen=G.Sequence(Waiting->GetThenPin(),-3,13);
     auto* HeldPanel=G.Get(Panel,-4,14);
     auto* Safe=G.Branch(Offscreen->GetThenPinGivenIndex(0),G.Valid(HeldPanel,-3,14),-2,13);
     auto* Suspend=G.Branch(Safe->GetThenPin(),G.Call(UWidget::StaticClass(),TEXT("IsVisible"),-1,14,HeldPanel)->GetReturnValuePin(),0,13);
     auto* HideNow=G.Sequence(Suspend->GetThenPin(),1,14);
-    G.Set(ClosePanel(G,HideNow,2,14),TEXT("bSPPendingOpen"),9,14,nullptr,TEXT("true"));
+    G.Set(ClosePanel(G,HideNow,2,14),TEXT("bSPPendingOpen"),9,14,nullptr,TEXT("false"));
     auto* Queued=G.Branch(Offscreen->GetThenPinGivenIndex(1),G.Valid(PC,-2,9),-1,8);
-    auto* Q=Queued->GetThenPin();int Pos=1;
-    auto Latch=[&](FName Flag,const FString& Key){Q=G.Set(Q,Flag,Pos,10,G.Math(TEXT("BooleanOR"),G.Get(Flag,Pos,11),Pos+1,11,Chord(G,PC,Key,Pos,12)));Pos+=2;};
-    Latch(TEXT("bSPPendingOpen"),SPSettings().PanelKey);for(const auto& C:SPSettings().Controls)Latch(C.Request,C.Key);
+    auto* Discard=ClearRequests(G,Queued->GetThenPin(),1,10);
+    Discard=G.Set(Discard,TEXT("bSPPendingOpen"),2,9,nullptr,TEXT("false"));
+    G.Set(Discard,F8WasDown,3,9,KeyDown(G,PC,*SPSettings().PanelKey,4,12));
     Tick=Waiting->GetElsePin();
     UEdGraphPin* Mesh = G.Get(TargetMesh, 0, 1);
     UK2Node_IfThenElse* HasMesh = G.Branch(Tick, G.Valid(Mesh, 1, 1), 2, 0);
@@ -519,6 +549,7 @@ void AddTick(FPanelGraph& G)
     auto* Stop=G.Sequence(CanSync->GetThenPin(),-2,22);
     auto* Silent=ClearRequests(G,ClosePanel(G,Stop,0,22),7,22);
     Silent=G.Set(Silent,TEXT("bSPPendingOpen"),8,22,nullptr,TEXT("false"));
+    Silent=G.Set(Silent,F8WasDown,9,22,KeyDown(G,Controller,*SPSettings().PanelKey,10,24));
     for(int J=0;J<SPSettings().Routes.Num();++J)Silent=G.Set(Silent,SPPeer(J),9+J,22);
     auto* Matches=G.Branch(Silent,G.Array(TEXT("Array_IsNotEmpty"),Hits,10,23)->GetReturnValuePin(),11,22);
     auto* Visual=G.Invoke(Matches->GetThenPin(),TEXT("SPRestore"),12,22);
@@ -596,7 +627,7 @@ void AddTick(FPanelGraph& G)
 
     UK2Node_IfThenElse* WantsClose = G.Branch(HandleInput->GetThenPinGivenIndex(1),
         G.Get(CloseRequested, 11, 5), 12, 5);
-    UEdGraphPin* F8Pressed = G.Math(TEXT("BooleanOR"),KeyPressed(G, F8Down, F8WasDown, 11, 6),13,6,G.Get(TEXT("bSPPendingOpen"),12,7));
+    UEdGraphPin* F8Pressed = KeyPressed(G, F8Down, F8WasDown, 11, 6);
     UK2Node_IfThenElse* WantsPanelToggle = G.Branch(WantsClose->GetElsePin(), F8Pressed, 14, 5);
     UK2Node_CallFunction* CheckOpen = G.Call(UWidget::StaticClass(), TEXT("IsVisible"), 14, 6, Border);
     UK2Node_IfThenElse* WasOpen = G.Branch(WantsPanelToggle->GetThenPin(), CheckOpen->GetReturnValuePin(), 15, 5);
@@ -614,6 +645,7 @@ void AddTick(FPanelGraph& G)
     Open=G.Set(Open,TEXT("SPRefresh"),20,5,nullptr,TEXT("true"));
     int32 XPos=21;
     for(const auto& C:Settings.Controls)if(!C.Indexed()){Open=RefreshStatus(C,G,Open,Mesh,G.Get(C.Status,XPos,7),XPos,5);XPos+=3;}
+    if(!Settings.Background.IsEmpty())G.LoadBackground(Open,Settings.Background);
     auto* Bookkeeping=HandleInput->GetThenPinGivenIndex(2);
     XPos=11;
     for(const auto& C:Settings.Controls){Bookkeeping=G.Set(Bookkeeping,C.Held,XPos,12,KeyDown(G,Controller,*C.Key,XPos,13));++XPos;}
@@ -630,6 +662,7 @@ void AddTick(FPanelGraph& G)
 } // namespace
 
 bool SPBuildDisk(UClass* PanelClass){return Disk::Build(PanelClass);}
+void SPAddMotionLogic(UWidgetBlueprint* BP){SilentMotionWidget(BP);}
 void SPAddPanelLogic(UWidgetBlueprint* BP)
 {
     check(BP && BP->SkeletonGeneratedClass);
@@ -639,6 +672,7 @@ void SPAddPanelLogic(UWidgetBlueprint* BP)
     AddVariable(BP, TargetMesh, USkeletalMeshComponent::StaticClass(), true);
     for(const auto& C:SPSettings().Controls) AddVariable(BP,C.Held);
     AddVariable(BP,TEXT("bSPDragReady"));
+    if(!SPSettings().Background.IsEmpty())AddVariable(BP,TEXT("bSPArtRequested"));
     FEdGraphPinType Vec;Vec.PinCategory=UEdGraphSchema_K2::PC_Struct;Vec.PinSubCategoryObject=TBaseStructure<FVector2D>::Get();
     FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPPrev"),Vec);
     FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPOffset"),Vec);
@@ -670,12 +704,19 @@ void SPAddPanelLogic(UWidgetBlueprint* BP)
         if(C.SplitBase())Finish=G.Set(Finish,C.BackCached,10,-9);
     }
     for(const auto& C:SPSettings().Controls)if(C.Palette())Finish=G.Set(Finish,C.Loaded,10,-10,nullptr,TEXT("0"));
+    if(!SPSettings().Background.IsEmpty()){
+        auto* Img=G.Get(TEXT("SPPanelBackground"),11,-18);
+        Finish=SetPanelVisibility(G,Finish,Img,TEXT("Collapsed"),12,-19);
+        Finish=G.Run(Finish,G.Call(UImage::StaticClass(),TEXT("SetBrushFromTexture"),13,-19,Img));
+        Finish=G.Set(Finish,TEXT("bSPArtRequested"),14,-19,nullptr,TEXT("false"));
+    }
     Finish=G.Set(Finish, TargetMesh, 11, -7);
     for(int J=0;J<SPSettings().Routes.Num();++J)Finish=G.Set(Finish,SPPeer(J),9+J,-9);
     Finish=G.Run(Finish,G.Array(TEXT("Array_Clear"),G.Get(TEXT("SPTargets"),11,-6),12,-7));
     Finish=G.Run(Finish,G.Array(TEXT("Array_Clear"),G.Get(TEXT("SPStageActors"),12,-6),13,-7));
     Finish=G.Set(Finish,TEXT("SPIdle"),14,-7,nullptr,TEXT("0"));
     Finish=G.Set(Finish,TEXT("SPMisses"),15,-7,nullptr,TEXT("0"));
+    if(HasMotion())Finish=ClearMotion(G,Finish);
     ClearPartSearch(G,Finish,16,-7);
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);

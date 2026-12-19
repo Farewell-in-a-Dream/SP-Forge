@@ -34,6 +34,7 @@
         for(int32 I=0;I<Switches.Num();++I){
             const auto& Parent=*Switches[I].Spec;
             if(&Parent==Probe.Spec || Parent.Route!=Probe.Spec->Route || !Parent.Outfit())continue;
+            if(Probe.Selection && Parent.Slots.Num()==Probe.Spec->Slots.Num() && (&Switches[I] > &Probe))continue;
             for(int32 Option=0;Option<Parent.Choices.Num();++Option){
                 if(!Probe.Spec->Slots.ContainsByPredicate([&](int32 Slot){return !Parent.Choices[Option].Contains(Slot);})){
                     Probe.Parents.Emplace(I,Option);
@@ -54,6 +55,9 @@
         auto* Field=FindFProperty<FBoolProperty>(Save->GetClass(),Probe.Spec->SaveField);
         return Field?static_cast<int32>(Field->GetPropertyValue_InContainer(Save)):INDEX_NONE;
     };
+    auto SavedChoice=[](const FTestControl& Probe){
+        return Probe.Selection && Probe.Spec->Choices.Last().IsEmpty()?Probe.Spec->Count()-1:1;
+    };
     const FString SaveSlot=Config.SaveSlot();
     auto* Existing=UGameplayStatics::DoesSaveGameExist(SaveSlot,0)?UGameplayStatics::LoadGameFromSlot(SaveSlot,0):nullptr;
     SP_REQUIRE(!Cold || Existing,"outfit cold process loaded the prior save");
@@ -62,11 +66,11 @@
         const int32 Count=Probe.Selection?Probe.Spec->Count():2;
         SP_REQUIRE(Probe.Expected>=0 && Probe.Expected<Count,"outfit or switch saved value is present and in range");
         if(Cold && Probe.Selection && Probe.Parents.IsEmpty()){
-            SP_REQUIRE(Probe.Expected==1,"cold save contains the non-default top-level outfit");
+            SP_REQUIRE(Probe.Expected==SavedChoice(Probe),"cold save contains the non-default top-level outfit");
         }
     }
     if(Cold && RememberedChild!=INDEX_NONE){
-        SP_REQUIRE(Switches[RememberedChild].Expected==1,"cold save retains the edited child state");
+        SP_REQUIRE(Switches[RememberedChild].Expected==SavedChoice(Switches[RememberedChild]),"cold save retains the edited child state");
     }
 
     struct FTestPeer {
@@ -160,6 +164,21 @@
                 }
                 return true;
             };
+            // A palette-only mesh has no controlled visibility section to invert.
+            // Verify that a saved alternate texture is actually missing at spawn.
+            auto StartsStale=[&](const FTestPeer& Peer){
+                if(!ManagedSlots[Peer.Route].IsEmpty())return !MatchesMasks(Peer);
+                bool NeedsPalette=false;
+                for(const auto& Binding:Config.Bindings){
+                    if(Binding.Route!=Peer.Route || !Binding.Palette())continue;
+                    const auto* Saved=FindFProperty<FIntProperty>(Existing->GetClass(),Binding.SaveField);
+                    if(!Saved)return false;
+                    const int32 Choice=Saved->GetPropertyValue_InContainer(Existing);
+                    if(!Binding.Images.IsValidIndex(Choice))return false;
+                    NeedsPalette|=Choice!=0;
+                }
+                return !NeedsPalette || !MatchesSavedPalette(Peer);
+            };
             auto ResetMasks=[&](const FTestPeer& Peer){
                 for(int32 LOD=0;LOD<Peer.Component->GetNumLODs();++LOD){
                     for(int32 Slot:ManagedSlots[Peer.Route]){
@@ -201,8 +220,8 @@
                 Attached.Component->SetLastRenderTime(-100.f);
                 Detached.Component->SetLastRenderTime(-100.f);
                 SP_REQUIRE(Target->WasRecentlyRendered(0.35f) && !Attached.Component->WasRecentlyRendered(0.35f) &&
-                    !Detached.Component->WasRecentlyRendered(0.35f) && !MatchesMasks(Attached) && !MatchesMasks(Detached),
-                    "new non-ticking outfit previews start stale and have incorrect sections");
+                    !Detached.Component->WasRecentlyRendered(0.35f) && StartsStale(Attached) && StartsStale(Detached),
+                    "new non-ticking outfit previews start inactive with unrestored sections or alternate palettes");
                 SP_REQUIRE(WaitForPreview(Attached),"non-anchor attached preview restores saved outfit and palette before F8");
                 // The synthetic panel frames do not advance the world clock on their own.
                 W->RealTimeSeconds+=2.0;
@@ -287,6 +306,9 @@
                 SP_REQUIRE(Trigger(I,true),"outfit hotkey switches every LOD in one frame and holds one choice");
                 for(int32 K=1;K<Probe.Spec->Count();++K){
                     SP_REQUIRE(Trigger(I,false),"outfit button cycles one mutually exclusive choice per frame");
+                    if(Probe.Spec->Choices[Probe.Expected].IsEmpty()){
+                        SP_REQUIRE(Matches(),"all-off choice leaves no managed part visible and keeps unrelated slots unchanged");
+                    }
                 }
                 SP_REQUIRE(Probe.Expected==Start,"outfit wraps after all choices");
             }else{
@@ -310,11 +332,11 @@
             }
         }
         if(RememberedChild!=INDEX_NONE){
-            SP_REQUIRE(Enter(RememberedChild) && Select(RememberedChild,1),"set non-default child state for restart");
+            SP_REQUIRE(Enter(RememberedChild) && Select(RememberedChild,SavedChoice(Switches[RememberedChild])),"set non-default child state for restart");
         }
         for(int32 I=0;I<Switches.Num();++I){
             if(Switches[I].Selection && Switches[I].Parents.IsEmpty()){
-                SP_REQUIRE(Select(I,1),"set non-default outfit choice for restart");
+                SP_REQUIRE(Select(I,SavedChoice(Switches[I])),"set non-default outfit choice for restart");
             }
         }
     }

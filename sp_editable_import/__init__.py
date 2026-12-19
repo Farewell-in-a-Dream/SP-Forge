@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""SP Forge 1.3.3, Blender 5.0 extension."""
+"""SP Forge 1.4.15, Blender 5.0 extension."""
 from pathlib import Path
 import bpy,json,re
 from bpy.props import StringProperty,BoolProperty,EnumProperty,CollectionProperty
-from . import bridge,graph,build,delivery
+from . import bridge,graph,build,delivery,physics_ui
 from .states import draw_state,SP_OT_view
 
 class SPFile(bpy.types.PropertyGroup):
@@ -37,12 +37,14 @@ class SPImport(bpy.types.Operator):
             delivery.require(all(p.is_relative_to(root) and delivery.resolve_source(p)['root']==str(root) for p in paths),'文件不在当前角色目录')
             existing=graph.board.members(ctx.scene,str(root))
             for item in existing:
-                if item.get('sp_tree') and not item['sp_tree'].get('board_v1'):graph.sync(item)
+                if not graph.board.numbered(item) and item.get('sp_tree') and not item['sp_tree'].get('board_v1'):graph.sync(item)
             # Do not reinterpret an old .blend where the old ALL default was never stored.
             new_scene=not ctx.scene.is_property_set('sp_textures') and not any(o.get('sp_origin') for o in ctx.scene.objects)
             objs=bridge.import_files(ctx,paths);ctx.view_layer.update()
             if new_scene and objs:ctx.scene.sp_textures='BOUND'
-            if not existing and len(objs)>1:graph.board.arrange(objs[0]['sp_tree'])
+            if not existing and len(objs)>1:
+                tree=next((o['sp_tree'] for o in objs if o.get('sp_tree')),None)
+                if tree:graph.board.arrange(tree)
             for i,o in enumerate(objs):
                 if o.find_armature():o.find_armature().hide_set(True)
                 # Show the separate editable parts together. Only hide a State
@@ -82,16 +84,18 @@ class SPPart(bpy.types.Operator):
     def invoke(self,ctx,event):return ctx.window_manager.invoke_props_dialog(self)
     def execute(self,ctx):
         import bmesh
-        obj=ctx.active_object;bm=bmesh.from_edit_mesh(obj.data);indices={f.material_index for f in bm.faces if f.select}
+        obj=ctx.active_object
+        if graph.board.numbered(obj):
+            self.report({'ERROR'},'编号分离件不创建蓝图节点，请先合并到原网格再创建部件')
+            return {'CANCELLED'}
+        bm=bmesh.from_edit_mesh(obj.data);indices={f.material_index for f in bm.faces if f.select}
         if len(indices)!=1:self.report({'ERROR'},'请选择同一材质的面');return {'CANCELLED'}
         i=next(iter(indices));src=obj.material_slots[i].material;tree,actual,nodes,instances=graph.sync(obj)
         path=src.get('sp_material_path') if src else None
         if src and src.get('sp_part') in nodes:
             n=nodes[src['sp_part']]
-            for step in range(2):
-                if not n.outputs[0].is_linked:break
-                n=n.outputs[0].links[0].to_node
-                if n.bl_idname==graph.MI:path=n.get('path');break
+            links=n.outputs[0].links
+            if len(links)==1 and links[0].to_node.bl_idname==graph.MI:path=links[0].to_node.get('path')
         if path not in instances:self.report({'ERROR'},'请先把当前材质连至原材质实例');return {'CANCELLED'}
         m=src.copy();m.name=self.title.strip() or 'Part'
         graph.inherit_slot_origin(src,m)
@@ -100,14 +104,14 @@ class SPPart(bpy.types.Operator):
         obj.data.materials.append(m);obj.active_material_index=len(obj.material_slots)-1;bpy.ops.object.material_slot_assign();bpy.ops.object.mode_set(mode='OBJECT')
         tree,actual,nodes,instances=graph.sync(obj);part=nodes[m['sp_part']]
         if self.toggle:
-            sw=tree.nodes.new(graph.SW);sw.caption=self.title.strip() or m.name;graph.add_link(tree,part,sw);sw.location_absolute=(part.location_absolute.x+270,part.location_absolute.y);part=sw
+            sw=tree.nodes.new(graph.SW);sw.caption=self.title.strip() or m.name;graph.add_link(tree,part,sw);sw.location_absolute=(part.location_absolute.x+270,part.location_absolute.y)
         graph.add_link(tree,part,instances[path]);return {'FINISHED'}
 
 class SPRefresh(bpy.types.Operator):
     bl_idname='spforge.refresh';bl_label='同步部件、属性 JSON 和外部贴图'
     def execute(self,ctx):
         try:
-            obj=ctx.active_object
+            obj=graph.board.require_material_owner(ctx.active_object,ctx.scene)
             if not obj.get('sp_manifest_digest'):delivery.bind(obj)
             meta=delivery.validate_source(obj);graph.sync(obj);root=Path(meta['layout']['root']);total=0
             for im in bpy.data.images:
@@ -120,13 +124,25 @@ class SPMain(bpy.types.Panel):
     def draw(self,ctx):
         ui=self.layout;sc=ctx.scene;o=ctx.active_object
         box=ui.box();box.operator('spforge.folder',icon='FILE_FOLDER')
+        box.operator('spforge.pack_textures',icon='IMAGE_DATA')
         if sc.sp_folder:
             box.label(text='Hero / '+Path(sc.sp_folder).name,icon='OUTLINER_OB_ARMATURE')
             for x in sc.sp_files:box.prop(x,'use',text=Path(x.relative).stem)
             box.operator('spforge.import_models',icon='IMPORT')
-        if not o or o.type!='MESH' or 'sp_origin' not in o:ui.label(text='选择一个导入的网格',icon='INFO');return
+        if not o or o.type!='MESH' or 'sp_origin' not in o:
+            ui.label(text='可单独打包 PNG，或选择网格导出',icon='INFO')
+            build.draw_status(box,sc)
+            return
         meta=json.loads(o['sp_origin']);box=ui.box();box.label(text=meta['name'],icon='MESH_DATA')
         box.label(text=f"原槽 {len(meta['slots'])}   ·   UV {len(o.data.uv_layers)}   ·   骨骼 {meta['bone_count']}")
+        if graph.board.numbered(o):
+            box.label(text='编号分离件 · 仅同步物理组',icon='INFO')
+            box.label(text='合回主网格后识别新材质')
+            owner=graph.board.material_owner(o,ctx.scene)
+            if owner and owner.get('sp_tree') and ctx.mode=='OBJECT':
+                box.operator('spforge.open_graph',text='打开主网格蓝图',icon='NODETREE')
+            if not owner:box.label(text='缺少无编号后缀的主网格',icon='ERROR')
+            return
         if ctx.mode=='EDIT_MESH':box.operator('spforge.split',icon='ADD');return
         box.operator('spforge.refresh',text='接入当前旧工程' if not o.get('sp_manifest_digest') else '',icon='FILE_REFRESH')
         warning=graph.warning_for(o)
@@ -151,11 +167,24 @@ class SPConfig(bpy.types.Panel):
     bl_idname='SPFORGE_PT_config';bl_label='构建设置';bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='SP 模组';bl_options={'DEFAULT_CLOSED'}
     def draw(self,ctx):
         ui=self.layout;sc=ctx.scene
+        bg=ui.box()
+        bg.label(text='游戏内切换面板',icon='IMAGE_DATA')
+        bg.prop(sc,'sp_panel_image')
+        if sc.sp_panel_image:
+            bg.prop(sc,'sp_panel_opacity',slider=True)
+            bg.label(text='等比铺满，居中裁切，随包分发',icon='INFO')
+        else:bg.label(text='留空使用默认底色。支持 PNG / JPG')
         for k in ('sp_build_name','sp_output','sp_engine','sp_python','sp_keep','sp_check'):ui.prop(sc,k)
 
-CLASSES=(*graph.CLASSES,SPFile,SPDirectory,SPImport,SPSelectParts,SPSelect,SPPart,SPRefresh,SP_OT_view,build.SPBuild,build.SPCheck,SPMain,SPConfig)
+CLASSES=(*graph.CLASSES,SPFile,SPDirectory,SPImport,SPSelectParts,SPSelect,SPPart,SPRefresh,SP_OT_view,build.SPBuild,build.SPTexturePack,build.SPCheck,SPMain,SPConfig)
 PROPS=dict(sp_folder=StringProperty(subtype='DIR_PATH'),sp_files=CollectionProperty(type=SPFile),sp_build_name=StringProperty(name='包名',default=''),
     sp_variants=EnumProperty(name='部件变体',items=[('AUTO','自动映射 State 变体','保留变体造型，匹配编辑的网格岛，同槽映射改刷的权重。手动选中的变体优先'),('SAME','统一使用当前造型','普通网格和自动生成的变体共用同一份 FBX，完整覆盖造型和权重。手动选中的变体优先'),('OFF','仅导出指定网格','不自动添加未选中的变体')],default='AUTO'),
+    sp_panel_image=StringProperty(name='背景图',subtype='FILE_PATH',default='',description='选择 PNG 或 JPG，清空路径恢复默认。建议单独放在角色 Textures 目录外'),
+    sp_panel_opacity=bpy.props.FloatProperty(name='背景图不透明度',subtype='FACTOR',min=0.0,max=1.0,default=0.84),
+    sp_hair_package=EnumProperty(name='身体和头发',items=[
+        ('AUTO','自动（Ashley 校验合包）','Ashley 优先合包，若容器头没有实测的 8 字节尾部填充则使用分包。其他角色沿用原设置'),
+        ('SEPARATE','头发独立分包','保留分包，共用面板。身体控制头发换色时，额外贴图独立打包。请安装 ZIP 中全部文件'),
+        ('ORIGINAL','标准合包','沿用旧版生成一组三件套。Ashley 如有 A-pose 请选自动或独立分包')],default='AUTO'),
     sp_batch=BoolProperty(name='同时打包其他选中网格',default=False),sp_show_slots=BoolProperty(),sp_last=StringProperty(),sp_keep=BoolProperty(name='保留中间 FBX'),
     sp_check=BoolProperty(name='在 UE 中测试面板',default=True),sp_output=StringProperty(name='输出目录',subtype='DIR_PATH'),
     sp_engine=StringProperty(name='UE 5.4',subtype='DIR_PATH',default=build.default_engine()),sp_python=StringProperty(name='Python',subtype='FILE_PATH',default=build.default_python()),
@@ -165,10 +194,12 @@ def menu(self,ctx):self.layout.operator('spforge.folder',text='白银之城 · �
 def register():
     for cls in CLASSES:bpy.utils.register_class(cls)
     for k,v in PROPS.items():setattr(bpy.types.Scene,k,v)
+    physics_ui.register()
     bpy.types.TOPBAR_MT_file_import.append(menu);bpy.types.NODE_HT_header.append(graph.header);bpy.types.NODE_MT_add.append(graph.menu)
     if not bpy.app.background:bpy.app.timers.register(graph.refresh,first_interval=.75,persistent=True)
 
 def unregister():
+    physics_ui.unregister()
     for f in (graph.refresh,build.redraw):
         if bpy.app.timers.is_registered(f):bpy.app.timers.unregister(f)
     bpy.types.TOPBAR_MT_file_import.remove(menu);bpy.types.NODE_HT_header.remove(graph.header);bpy.types.NODE_MT_add.remove(graph.menu)
