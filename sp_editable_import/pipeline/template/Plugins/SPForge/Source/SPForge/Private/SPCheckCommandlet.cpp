@@ -404,6 +404,7 @@ int32 USPCheckCommandlet::Main(const FString& Params)
             M->VisibilityBasedAnimTickOption=EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
             M->SetComponentTickEnabled(M!=NoTick);
         }
+        Sim->VisibilityBasedAnimTickOption=EVisibilityBasedAnimTickOption::AlwaysTickPose;
         Frozen->bPauseAnims=true;
         NoUpdate->bNoSkeletonUpdate=true;
         for(auto* M:{Frozen,Follower,NoTick,NoUpdate})M->SetDisablePostProcessBlueprint(true);
@@ -415,7 +416,8 @@ int32 USPCheckCommandlet::Main(const FString& Params)
             Widget->Tick(FGeometry(),Dt);
         };
         auto Protected=[&](){
-            return Frozen->bPauseAnims && Frozen->GetDisablePostProcessBlueprint() &&
+            return Sim->VisibilityBasedAnimTickOption==EVisibilityBasedAnimTickOption::AlwaysTickPose &&
+                Frozen->bPauseAnims && Frozen->GetDisablePostProcessBlueprint() &&
                 Follower->GetDisablePostProcessBlueprint() && NoUpdate->bNoSkeletonUpdate &&
                 NoUpdate->GetDisablePostProcessBlueprint() && NoTick->GetDisablePostProcessBlueprint() &&
                 !NoTick->IsComponentTickEnabled();

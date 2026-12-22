@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Silver Palace tagged properties for the known hair mesh layout."""
+"""Silver Palace meshes that use only a rendering physics asset."""
 
 from math import isfinite
 import re
@@ -31,9 +31,18 @@ def is_hair_name(name):
     return isinstance(name, str) and _HAIR_NAME.search(name) is not None
 
 
+def render_profile(plan):
+    """Share serialization without routing accessories into the hair package."""
+    if not plan:
+        return None
+    if 'hair_profile' in plan and 'accessory_profile' in plan:
+        raise ValueError('同一网格包含两份渲染属性')
+    return plan.get('hair_profile', plan.get('accessory_profile'))
+
+
 def _require(condition, detail):
     if not condition:
-        raise ValueError(f'头发网格属性 · {detail}')
+        raise ValueError(f'网格渲染属性 · {detail}')
 
 
 def _package(reference):
@@ -73,21 +82,21 @@ def _source_sections(models, lod_count, material_count):
     return all_sections, flags
 
 
-def read_hair_profile(mesh_export, slots):
+def read_render_profile(mesh_export, slots):
     """Return JSON-safe property data in the source mesh's native slot order."""
     if not isinstance(mesh_export, dict) or mesh_export.get('Type') not in ('SkeletalMesh', 'USkeletalMesh'):
         return None
-    name = mesh_export.get('Name')
-    if not is_hair_name(name):
-        return None
-
     props = mesh_export.get('Properties')
     materials = mesh_export.get('SkeletalMaterials')
     _require(isinstance(props, dict) and isinstance(materials, list), '缺少网格属性或材质槽')
+    # An unparseable reference must not be mistaken for an intentionally absent one.
+    for key in ('PhysicsAsset', 'Physics', 'ShadowPhysicsAsset', 'PostProcessAnimBlueprint',
+                'PostProcessAnimationBlueprint', 'PostProcessAnimInstance'):
+        _require(key not in props and key not in mesh_export, f'存在 {key}，不能按仅渲染物理的网格导出')
     _require(all(isinstance(row, dict) for row in materials), '无效的材质槽')
     names = [row.get('MaterialSlotName') for row in materials]
     _require(names and all(_is_name(name) for name in names), '无效的材质槽名')
-    _require(names == list(slots) and len(set(names)) == len(names), '头发属性的原始材质槽顺序不符')
+    _require(names == list(slots) and len(set(names)) == len(names), '原始材质槽顺序不符')
     # Optional UE fields can be omitted, explicitly empty or defined per slot.
     # Keep these cases distinct and never create another character's parameters.
     array_keys = ('MaterialSlotRenderOrders', 'MaterialSlotDynamicParameters')
@@ -117,7 +126,7 @@ def read_hair_profile(mesh_export, slots):
 
     settings = props.get('ComponentPreSettings', {})
     _require(isinstance(settings, dict) and set(settings).issubset(_COMPONENT_SWITCHES)
-             and all(type(v) is bool for v in settings.values()), 'ComponentPreSettings 与已知头发字段不符')
+             and all(type(v) is bool for v in settings.values()), 'ComponentPreSettings 存在不支持的字段')
     manual_sort = props.get('bEnableManualSort')
     _require('bEnableManualSort' in absent or type(manual_sort) is bool, '缺少有效的 bEnableManualSort')
     lods = props.get('LODInfo')
@@ -149,9 +158,9 @@ def read_hair_profile(mesh_export, slots):
                 component_settings={key: settings[key] for key in _COMPONENT_SWITCHES if key in settings}, manual_sort=manual_sort)
 
 
-def hair_slots(plan):
+def render_slots(plan):
     """Resolve each edited slot to the property data of its original material."""
-    source = plan['hair_profile']['material_slots']
+    source = render_profile(plan)['material_slots']
     by_name = {row['slot']: row for row in source}
     by_material = {}
     for row in source:
@@ -165,7 +174,7 @@ def hair_slots(plan):
             _require(all(original.get(key) == other.get(key) for other in candidates[1:]
                          for key in ('render_order', 'params', 'section_flags')),
                      f'新增槽 {row["slot"]} 的材质对应多个渲染设置不同的原槽，无法确定继承来源')
-        _require(original is not None and original['material'] == row['material'], f'无法匹配材质槽 {row["slot"]} 的原始头发设置')
+        _require(original is not None and original['material'] == row['material'], f'无法匹配材质槽 {row["slot"]} 的原始渲染设置')
         result.append(original)
     return result
 
@@ -205,9 +214,9 @@ def _read_parameters(fields, data, names):
                 LayerIndex=unpack_from('<i', layer)[0], Operation=_read_name(operation, names))
 
 
-def verify_hair_profile(a, plan, *, decoded=None):
+def verify_render_profile(a, plan, *, decoded=None):
     """Read the written game export and check the fields against the build plan."""
-    profile = plan.get('hair_profile') if plan else None
+    profile = render_profile(plan)
     if profile is None:
         return None
 
@@ -219,12 +228,12 @@ def verify_hair_profile(a, plan, *, decoded=None):
     header, names, _, export, _ = getbody(a)
     props, _ = tags(export, names)
     mesh = decoded if decoded is not None else decode(a)
-    slots = hair_slots(plan)
+    slots = render_slots(plan)
     count = len(slots)
     _require([name for name, _ in mesh['slots']] == [s['slot'] for s in plan['slots']], '回读的材质槽与计划不符')
     def optional(key):
         present = key not in profile.get('absent', ())
-        _require((key in props) == present, f'{key} 的存在性与原始头发不符')
+        _require((key in props) == present, f'{key} 的存在性与原始网格不符')
         return present
 
     expected_orders = [row['render_order'] for row in slots]
@@ -265,8 +274,8 @@ def verify_hair_profile(a, plan, *, decoded=None):
     _require(unpack_from('<Q', a, header[6] + 8 * hash_index)[0] == objecthash(expected_path.rsplit('/', 1)[-1]),
              'RenderingPhysicsAsset 导入对象不符')
     for key, optional in (('PhysicsAsset', 'phys'), ('ShadowPhysicsAsset', 'shadow'), ('PostProcessAnimBlueprint', 'post')):
-        if not plan.get(optional) and (optional != 'post' or not ((plan.get('controls') and not plan.get('passive_palette')) or any(c['enabled'] for c in plan.get('physics_chains',())))) and key in props:
-            _require(_field(props, key, ('ObjectProperty',)) == bytes(4), f'头发写入了未配置的 {key} 引用')
+        if not plan.get(optional) and (optional != 'post' or not ((plan.get('controls') and not plan.get('passive_palette')) or plan.get('visibility_sync') or any(c['enabled'] for c in plan.get('physics_chains',())))) and key in props:
+            _require(_field(props, key, ('ObjectProperty',)) == bytes(4), f'写入了未配置的 {key} 引用')
 
     screens = profile['screens']
     _require(mesh['n'] == len(screens), '回读的 LOD 数量不符')
@@ -303,7 +312,7 @@ def verify_hair_profile(a, plan, *, decoded=None):
         data = _field(props, 'SamplingInfo', SAMPLING_TYPES)
         fields, end = tags(b'\0' + data, names)
         _require(len(fields) == 2 and end == len(data) + 1, '回读的 SamplingInfo 字段不符')
-        regions = build_sampling_regions(sampling, plan['slots'], slots, sections, mesh['bones'])
+        regions = build_sampling_regions(sampling, plan['slots'], slots, mesh['first'], mesh['bones'], export)
         sampling_report = verify_sampling(fields, regions, len(screens), names, tags, _field, _read_array, _read_name, _require)
 
     return dict(rendering=expected_path, screens=screens, cpu_access=profile['cpu_access'], render_orders=expected_orders, component_settings=expected_settings,

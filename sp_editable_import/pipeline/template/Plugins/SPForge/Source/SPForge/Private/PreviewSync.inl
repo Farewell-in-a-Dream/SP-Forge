@@ -330,7 +330,22 @@ void MotionPreview(FPanelGraph& G,PPin In,PPin Mesh,PPin ClassOK){
     BaseOk=G.Branch(BaseOk,NoUpdate,48,87)->GetElsePin();
     BaseOk=G.Branch(BaseOk,Follow,49,87)->GetElsePin();
     if(HasMotion()){
-        BaseOk=G.WriteMember(BaseOk,Mesh,USkinnedMeshComponent::StaticClass(),TEXT("VisibilityBasedAnimTickOption"),50,83,TEXT("AlwaysTickPoseAndRefreshBones"));
+        // A CharShow SceneCapture may have no LastRenderTime. Keep normal gameplay
+        // and team actors on their own tick policies, even if they reuse this mesh.
+        auto* Dispatch=G.Sequence(BaseOk,50,80);
+        auto* Owner=G.Call(UActorComponent::StaticClass(),TEXT("GetOwner"),46,78,Mesh)->GetReturnValuePin();
+        auto* Class=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),47,78);
+        G.Link(Owner,Class->FindPinChecked(TEXT("Object")));
+        auto* SoftClass=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_ClassToSoftClassReference"),48,77);
+        G.Link(Class->GetReturnValuePin(),SoftClass->FindPinChecked(TEXT("Class")));
+        auto* Name=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToString"),48,78);
+        G.Link(SoftClass->GetReturnValuePin(),Name->FindPinChecked(TEXT("SoftClassReference")));
+        auto* Showcase=G.Call(UKismetStringLibrary::StaticClass(),TEXT("StartsWith"),49,78);
+        G.Link(Name->GetReturnValuePin(),Showcase->FindPinChecked(TEXT("SourceString")));
+        G.Default(Showcase,TEXT("InPrefix"),TEXT("/Game/ArtRes/LevelSequenceRes/CharShow/BP_CharShow/"));
+        auto* OnlyShow=G.Branch(Dispatch->GetThenPinGivenIndex(0),Showcase->GetReturnValuePin(),51,78);
+        G.WriteMember(OnlyShow->GetThenPin(),Mesh,USkinnedMeshComponent::StaticClass(),TEXT("VisibilityBasedAnimTickOption"),52,78,TEXT("AlwaysTickPoseAndRefreshBones"));
+        BaseOk=Dispatch->GetThenPinGivenIndex(1);
     }
     auto* Try=G.Branch(BaseOk,Off,50,87)->GetThenPin();
     Try=G.Branch(Try,Seen->GetReturnValuePin(),51,87)->GetElsePin();

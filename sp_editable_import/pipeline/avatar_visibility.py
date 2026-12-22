@@ -4,20 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import hashlib
-import json
-import os
-import re
-import shutil
 import struct
-import subprocess
 
 from sp_pack import expand_names, objecthash, _parse_name_batch, getbody, tags, check, U, u, q
 
 ROOT = '/Game/LogicRes/Configs/SPCharacterDataDriven/InstanceCharacterData/'
-_ZERO_AES = '0x' + '0' * 64
-_CHUNK_RE = re.compile(r'\b([0-9a-fA-F]{16}00000001)\b')
-_HERO_RE = re.compile(r'/ArtRes/CharRes/Hero/([^/]+)/', re.IGNORECASE)
-_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
 def _fieldset(blob, offset):
@@ -27,6 +18,12 @@ def _fieldset(blob, offset):
         key: (offset + v[0] - 1, offset + v[1] - 1, v[2], v[3], v[4], v[5])
         for key, v in values.items()
     }, offset + consumed - 1
+
+
+class NoMaterialGroups(ValueError):
+    # Some world/assistant configs contain only mesh or part visibility.
+    # They have no section list to extend.
+    pass
 
 
 def _read(raw):
@@ -65,6 +62,8 @@ def _read(raw):
     check(imp >> 62 == 2 and idx < len(deps) and cls < (h[7] - h[6]) // 8, '无效主网格引用')
     mesh = deps[idx]
     check(U('<Q', raw, h[6] + cls * 8)[0] == objecthash(mesh.rsplit('/', 1)[-1]), '主网格对象不匹配')
+    if 'PawnPartMaterialVisibilityGroupConfig' not in fields:
+        raise NoMaterialGroups('此配置没有材质显隐分组')
     root = fields['PawnPartMaterialVisibilityGroupConfig']
     check(
         root[3][:4] == ['MapProperty', 'NameProperty', 'StructProperty', 'MaterialVisibilityGroupConfig']
@@ -266,256 +265,48 @@ def avatar_visibility_bindings(plan: dict) -> list[tuple[str, str]]:
     return bindings
 
 
-def _hero_name(plan):
-    hero = str(plan.get('character') or '').strip()
-    if hero:
-        return hero
-    m = _HERO_RE.search(str(plan.get('package') or ''))
-    return m.group(1) if m else ''
+def matching_avatars(plan, store, warn):
+    """Use explicitly supplied overrides first, then the current native configs.
 
-
-def _cache_dir(plan, cache_root=None):
-    if cache_root is not None:
-        base = Path(cache_root)
-    elif os.environ.get('SP_VISIBILITY_CACHE_DIR'):
-        base = Path(os.environ['SP_VISIBILITY_CACHE_DIR'])
-    else:
-        local = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local'))
-        base = local / 'SPForge' / 'VisibilitySources'
-    return base / plan['source_sha256']
-
-
-def _find_retoc():
-    env_retoc = os.environ.get('SP_RETOC') or os.environ.get('SPFORGE_RETOC')
-    if env_retoc is not None:
-        p = Path(env_retoc)
-        return p if p.is_file() else None
-    found = shutil.which('retoc')
-    return Path(found) if found else None
-
-
-def _read_fmodel_game_and_key():
-    env_cfg = os.environ.get('SP_FMODEL_SETTINGS')
-    if env_cfg is not None:
-        cfg_path = Path(env_cfg)
-    else:
-        appdata = os.environ.get('APPDATA')
-        if not appdata:
-            return None, None
-        cfg_path = Path(appdata) / 'FModel' / 'AppSettings.json'
-    if not cfg_path.is_file():
-        return None, None
-    try:
-        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return None, None
-    game_dir = None
-    main_key = None
-    per_dir = cfg.get('PerDirectory') or {}
-    for key_path, entry in per_dir.items():
-        if not isinstance(entry, dict):
-            continue
-        if 'silver' not in str(key_path).lower():
-            continue
-        aes = entry.get('AesKeys') or {}
-        mk = str(aes.get('mainKey') or '').strip()
-        if mk and not main_key:
-            main_key = mk
-            if Path(key_path).is_dir():
-                game_dir = Path(key_path)
-    if game_dir is None:
-        for field in ('GameDirectory', 'PropertiesDirectory'):
-            gd = str(cfg.get(field) or '').strip()
-            if gd and 'silver' in gd.lower() and Path(gd).is_dir():
-                game_dir = Path(gd)
-                break
-    return game_dir, main_key
-
-
-def _find_game_and_key():
-    fm_dir, fm_key = _read_fmodel_game_and_key()
-    env_game = os.environ.get('SP_GAME_DIR')
-    key = str(os.environ.get('SP_AES_KEY') or fm_key or _ZERO_AES).strip() or _ZERO_AES
-    if env_game is not None:
-        p = Path(env_game)
-        return (p if p.is_dir() else None), key
-    if fm_dir is not None and fm_dir.is_dir():
-        return fm_dir, key
-    return None, key
-
-
-def _find_logic_utoc(game_dir):
-    if not game_dir or not game_dir.is_dir():
-        return None
-    roots = []
-    for sub in (
-        game_dir / 'Saved' / 'PersistentDownloadDir' / 'Paks',
-        game_dir / 'SilverPalace' / 'Saved' / 'PersistentDownloadDir' / 'Paks',
-        game_dir / 'Silver Palace' / 'SilverPalace' / 'Saved' / 'PersistentDownloadDir' / 'Paks',
-        game_dir / 'Content' / 'Paks',
-        game_dir / 'SilverPalace' / 'Content' / 'Paks',
-        game_dir / 'Silver Palace' / 'SilverPalace' / 'Content' / 'Paks',
-    ):
-        if sub.is_dir() and sub not in roots:
-            roots.append(sub)
-    if not roots:
-        roots.append(game_dir)
-    for r in roots:
-        for p in sorted(r.rglob('pakchunk1-BaseLogicRes-WindowsClient.utoc')):
-            if p.is_file():
-                return p
-    return None
-
-
-def _matches_mesh(path, mesh):
-    try:
-        raw = path.read_bytes()
-        if not 0 < len(raw) <= 8 * 1024**2:
-            return False
-        _, leader, *_ = _read(raw)
-        return leader == mesh
-    except Exception:
-        return False
-
-
-def _write_cache_atomic(cache_dir: Path, fname: str, raw: bytes) -> Path:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    dest = cache_dir / fname
-    tmp = cache_dir / f'.{fname}.{os.getpid()}.tmp'
-    tmp.write_bytes(raw)
-    os.replace(tmp, dest)
-    return dest
-
-
-def _extract_via_iostore(hero: str, mesh: str, cache_dir: Path, engine=None) -> list[Path] | None:
-    try:
-        import game_iostore
-        store = game_iostore.open_default(engine=engine)
-    except Exception:
-        return None
+    Never select a previous game's cached asset by mesh hash. A user folder
+    may contain other characters or unrelated versions of the same CDA.
+    """
+    root = Path(plan.get('avatar_source_folder') or Path(plan['root']) / 'SP_Actors').resolve()
+    mesh = plan['package']
+    found = set()
+    if root.is_dir():
+        for path in sorted(root.glob('CDA_PawnAvatar_*.uasset')):
+            if not path.is_file() or path.resolve().parent != root or not 0 < path.stat().st_size <= 8*1024**2:
+                continue
+            data = path.read_bytes()
+            try:
+                pkg, leader, *_ = _read(data)
+            except NoMaterialGroups:
+                continue
+            except (AssertionError, ValueError, IndexError, KeyError, struct.error, UnicodeError):
+                warn('跳过格式不匹配的编队配置 '+path.name)
+                continue
+            if leader == mesh:
+                check(pkg.casefold() not in found, '同一编队配置存在多个本地来源 '+pkg)
+                found.add(pkg.casefold())
+                yield pkg, data
     if store is None:
-        return None
-    prefix = f'{ROOT}{hero}/'
-    pkgs = [p for p in store.list_packages(prefix) if p.rsplit('/', 1)[-1].startswith('CDA_PawnAvatar_')]
-    if not pkgs:
-        return []
-    extracted: list[Path] = []
-    for pkg in pkgs:
+        return
+    prefix = ROOT + plan['character'] + '/'
+    for pkg in store.list_packages(prefix):
+        if not pkg.rsplit('/',1)[-1].startswith('CDA_PawnAvatar_') or pkg.casefold() in found:
+            continue
+        data = store.read_package(pkg)
+        if not data or len(data) > 8*1024**2:
+            warn('无法读取编队配置 '+pkg)
+            continue
         try:
-            raw = store.read_package(pkg)
-            if not raw or not 0 < len(raw) <= 8 * 1024**2:
-                continue
-            _, leader, *_ = _read(raw)
-            if leader != mesh:
-                continue
-            fname = pkg.rsplit('/', 1)[-1] + '.uasset'
-            extracted.append(_write_cache_atomic(cache_dir, fname, raw))
-        except Exception:
+            name, leader, *_ = _read(data)
+        except NoMaterialGroups:
             continue
-    return extracted
-
-
-def _extract_from_game(plan, cache_dir, engine=None):
-    mesh = plan.get('package')
-    hero = _hero_name(plan)
-    if not mesh or not hero:
-        return []
-    io_hits = _extract_via_iostore(hero, mesh, cache_dir, engine=engine)
-    if io_hits is not None:
-        return io_hits
-    retoc = _find_retoc()
-    game_dir, key = _find_game_and_key()
-    utoc = _find_logic_utoc(game_dir)
-    if not retoc or not utoc:
-        return []
-    try:
-        listed = subprocess.run(
-            [str(retoc), '-a', key, 'list', '--path', str(utoc)],
-            capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if listed.returncode != 0:
-        return []
-    prefix = f'instancecharacterdata/{hero.lower()}/'
-    targets = []
-    for line in listed.stdout.splitlines():
-        low = line.lower()
-        if prefix not in low or 'cda_pawnavatar_' not in low or not low.rstrip().endswith('.uasset'):
+        except (AssertionError, ValueError, IndexError, KeyError, struct.error, UnicodeError):
+            warn('跳过不支持的编队配置 '+pkg)
             continue
-        m = _CHUNK_RE.search(line)
-        if not m:
-            continue
-        fname = line.strip().replace('\\', '/').rsplit('/', 1)[-1]
-        if not fname.startswith('CDA_PawnAvatar_'):
-            continue
-        targets.append((m.group(1), fname))
-    if not targets:
-        return []
-    extracted = []
-    for chunk_id, fname in targets:
-        try:
-            got = subprocess.run(
-                [str(retoc), '-a', key, 'get', str(utoc), chunk_id],
-                capture_output=True, timeout=30, creationflags=_NO_WINDOW,
-            )
-            if got.returncode != 0 or not 0 < len(got.stdout) <= 8 * 1024**2:
-                continue
-            raw = got.stdout
-            _, leader, *_ = _read(raw)
-            if leader != mesh:
-                continue
-            extracted.append(_write_cache_atomic(cache_dir, fname, raw))
-        except Exception:
-            continue
-    return extracted
-
-
-def candidates(plan, cache_root=None, engine=None):
-    base = Path(plan['root'])
-    cache_dir = _cache_dir(plan, cache_root=cache_root)
-    paths = [base / 'SP_Actors', cache_dir]
-    paths.extend(Path(item['path']).parent for item in plan.get('plot_sources', ()))
-    if plan.get('avatar_source_folder'):
-        paths.insert(0, Path(plan['avatar_source_folder']))
-    seen = set()
-    mesh = plan.get('package')
-    matched = False
-    for folder in dict.fromkeys(paths):
-        for f in sorted(folder.glob('CDA_PawnAvatar_*.uasset')):
-            if not f.is_file() or f.resolve().parent != folder.resolve() or not 0 < f.stat().st_size <= 8 * 1024**2:
-                continue
-            resolved = f.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                if mesh and _matches_mesh(f, mesh):
-                    matched = True
-                yield f
-    if mesh and not matched:
-        for f in _extract_from_game(plan, cache_dir, engine=engine):
-            resolved = f.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                yield f
-
-
-def find_and_extract_avatar_cdas(plan: dict, cache_root=None, engine=None) -> list[Path]:
-    """Return local or auto-extracted CDA_PawnAvatar_*.uasset files for *plan*."""
-    return list(candidates(plan, cache_root=cache_root, engine=engine))
-
-
-def auto_patch_avatar_visibility(
-    plan: dict,
-    cache_root=None,
-    engine=None,
-) -> list[tuple[str, bytes, list[str], dict]]:
-    """Compute visibility bindings for *plan* and patch all matching CDA_PawnAvatar assets."""
-    bindings = avatar_visibility_bindings(plan)
-    if not bindings:
-        return []
-    patched: list[tuple[str, bytes, list[str], dict]] = []
-    for src in find_and_extract_avatar_cdas(plan, cache_root=cache_root, engine=engine):
-        hit = patch(src.read_bytes(), plan['package'], bindings)
-        if hit is not None:
-            patched.append(hit)
-    return patched
+        if leader == mesh:
+            check(name == pkg, '编队配置包名不一致 '+pkg)
+            yield pkg, data

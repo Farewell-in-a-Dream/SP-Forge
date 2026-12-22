@@ -246,7 +246,7 @@ struct FSPSettings {
                        FMath::FloorToDouble(TargetVal)!=TargetVal||FMath::FloorToDouble(SourceVal)!=SourceVal)return false;
                     const int32 TargetIdx=static_cast<int32>(TargetVal);
                     const int32 SourceIdx=static_cast<int32>(SourceVal);
-                    if(TargetIdx<0||TargetIdx>=R.SlotNames.Num()||SourceIdx<0||SourceIdx>=R.Native||
+                    if(TargetIdx<R.Native||TargetIdx>=R.SlotNames.Num()||SourceIdx<0||SourceIdx>=R.Native||
                        TargetIdx==SourceIdx||R.VisibilityFollowers.Contains(TargetIdx))return false;
                     R.VisibilityFollowers.Add(TargetIdx,SourceIdx);
                 }

@@ -94,7 +94,9 @@ def export():
             from variant_retarget import apply_retarget_to_snapshot
             face_indices,report=apply_retarget_to_snapshot(obj,rig,plan,face_indices)
             mesh=obj.data
-            weights_report['mapped']=apply_snapshot_weights(obj)
+            # All weights come from the already repaired source snapshot. A
+            # second 0.02 cutoff could discard legitimate normalized influences.
+            weights_report['mapped']=apply_snapshot_weights(obj,native_indices=set())
         else:
             from map_variant import build_variant
             face_indices,report,native_indices=build_variant(obj,plan,face_indices)

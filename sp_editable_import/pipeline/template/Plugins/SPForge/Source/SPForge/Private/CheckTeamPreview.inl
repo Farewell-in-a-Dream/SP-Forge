@@ -4,7 +4,8 @@ if(TeamProbe){
     const int32 Result=[&]()->int32{
         PumpWidget();
         auto* Widget=View();
-        if(Widget)for(int K=0;K<4;++K)Widget->Tick(FGeometry(),1.f/60.f);
+        SP_REQUIRE(Widget && Widget->IsInViewport(),"team preview observer is active");
+        for(int K=0;K<4;++K)Widget->Tick(FGeometry(),1.f/60.f);
         const auto& ConfigRoute=Config.Routes[Config.Local];
         const int32 N=Target->GetNumLODs();
         SP_REQUIRE(N>0 && (!TestFive || N==ConfigRoute.LODs),"formation preview LOD count");

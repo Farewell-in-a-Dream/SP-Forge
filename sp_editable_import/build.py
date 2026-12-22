@@ -2,9 +2,10 @@
 import bpy,os,json,subprocess,re,hashlib,shutil
 from pathlib import Path
 from datetime import datetime
-from .delivery import extra_textures,job_control_groups,include_colors,require,validate_source,profile,texture_changes,valid_pkg,rig_signature,texture_only_plan,digest
+from .delivery import is_body_plan,extra_textures,job_control_groups,include_colors,require,validate_source,profile,texture_changes,valid_pkg,rig_signature,texture_only_plan,digest
 from .graph import compile_slots
 from .skin_weights import plan_weights,check_armature
+from .pipeline.hair_profile import render_profile,render_slots
 
 HERE=Path(__file__).resolve().parent
 JOB=None;LATEST=None
@@ -42,11 +43,15 @@ def prepare(obj,mode):
     weight_preview,_=plan_weights(obj)
     slots,controls,key=compile_slots(obj,meta)
     for s in slots:valid_pkg(s['material'])
-    if refs.get('hair_profile'):
-        from .pipeline.hair_profile import hair_slots
-        hair_slots(dict(slots=slots,hair_profile=refs['hair_profile']))
+    render=render_profile(refs)
+    if render:
+        render_slots(dict(slots=slots,**refs))
     ns='/Game/SPForge/'+layout['character']+'/M'+hashlib.sha256(meta['package'].encode()).hexdigest()[:12]
     skipped=[];notices=[]
+    if refs.get('accessory_profile'):
+        notices.append('饰品沿用原骨架及渲染物理引用')
+    if render and any(r.get('weighted') for r in (render.get('sampling') or {}).get('regions',())):
+        notices.append('按导出网格的三角形面积重建区域采样')
     textures=texture_changes(meta,mode,skipped,controls,notices=notices)
     if unused:notices.append('本部件未刷有效权重，跳过骨链 '+'、'.join(unused))
     for c in chains:
@@ -106,6 +111,12 @@ def _validate_control_groups(plans):
     return groups
 
 
+def _build_order(p):
+    # The owner must be cooked before any widget or host that depends on it.
+    return (_is_retarget(p), bool(re.search(r'_State[0-9]+_',p['object'])),
+            not is_body_plan(p), p['package'])
+
+
 def share_panels(plans):
     """Pool only equivalent controls on compatible variants, without changing any Blender data."""
     groups={}
@@ -121,11 +132,11 @@ def share_panels(plans):
     # Stable order regardless of active object. Keep primary Hero families ahead of
     # cross-directory Boss/NPC retarget routes so the primary body always owns the
     # shared widget and save data.
-    families=sorted(groups.values(),key=lambda g:(all(_is_retarget(p) for p in g),min(p['package'] for p in g)))
+    families=sorted(groups.values(),key=lambda g:min(map(_build_order,g)))
     routes=[];panel_key=families[0][0]['panel_key']
     for group in families:
         require(len(group)<=16,'同一面板最多支持 16 个网格')
-        ordered=sorted(group,key=lambda p:p['package'])
+        ordered=sorted(group,key=_build_order)
         peers=[p['package'] for p in ordered]
         first=ordered[0]
         require(first['panel_key']==panel_key,'同一角色的部件蓝图需使用相同面板键 '+panel_key)
@@ -149,7 +160,7 @@ def share_panels(plans):
 
     _validate_control_groups(plans)
     if len(families)>1:
-        owner=families[0][0]
+        owner=min(families[0],key=_build_order)
         name=owner['namespace']
         for p in plans:
             if p['controls']:
@@ -163,14 +174,15 @@ def make_job(ctx):
         except ValueError as exc:raise ValueError(obj.name+' · '+str(exc)) from exc
     require(len({p['root'] for p in plans})==1,'一次只能导出同一个角色目录的网格')
     require(len({p['package'].casefold() for p in plans})==len(plans),'同一网格选中了多个分离件或副本，请先以原网格为活动对象 Ctrl+J 合并分离件，或取消选择重复副本')
-    from .variant_retarget import parse_extra_variant_paths
-    extra_variants=parse_extra_variant_paths(getattr(scene,'sp_extra_variants',''),abspath_fn=bpy.path.abspath)
-    if scene.sp_variants!='OFF' or extra_variants:
+    if scene.sp_variants!='OFF':
+        from .variant_retarget import parse_extra_variant_paths
         from .variants import expand_variants
-        expand_variants(plans,targets,scene.sp_variants,extra_variants=extra_variants)
+        extra=parse_extra_variant_paths(scene.sp_extra_variants,abspath_fn=bpy.path.abspath)
+        expand_variants(plans,targets,scene.sp_variants,extra_variants=extra,
+                        search_cross_directory=scene.sp_search_cross_directory)
     # User selection order can place a State or retarget mesh ahead of its base. Build
     # ordinary meshes first so checks can load them when verifying siblings.
-    pairs=sorted(zip(plans,targets),key=lambda pair:(_is_retarget(pair[0]),bool(re.search(r'_State[0-9]+_',pair[0]['object'])),pair[0]['package']))
+    pairs=sorted(zip(plans,targets),key=lambda pair:_build_order(pair[0]))
     plans=[p for p,o in pairs];targets=[o for p,o in pairs]
     share_panels(plans)
     include_colors(plans)
@@ -178,7 +190,7 @@ def make_job(ctx):
     plot=collect_sources(plans,scene)
     for p,rows in zip(plans,plot['sources_by_plan']):
         p['plot_sources']=rows
-        if getattr(scene,'sp_plot_dir',''):
+        if is_body_plan(p) and getattr(scene,'sp_plot_dir','').strip():
             p['avatar_source_folder']=bpy.path.abspath(scene.sp_plot_dir)
     if plans and plot['notices']:
         plans[0].setdefault('notices',[]).extend(plot['notices'])
@@ -243,7 +255,7 @@ def configure_job(scene,plans,targets,standalone=None):
         # A body that owns the widget can discover hair for color changes.
         # Preserve the native Hair01 post-process and independent hair exports.
         drivers=[x for x in plans if x.get('controls') and not x.get('reuse_widget')
-                 and not x.get('hair_profile') and re.search(r'_Body[0-9]*$',x['object'],re.I)]
+                 and is_body_plan(x) and not _is_retarget(x)]
         if (mode=='SEPARATE' or plans[0]['character'].casefold()=='ashley') and len(drivers)==1:
             driver=drivers[0]
             for route in driver.get('routes',[]):
@@ -355,14 +367,16 @@ class SPCheck(bpy.types.Operator):
                     if job.get('auto_merge'):label='优先合包，包头尾部填充不符时自动分包'
                     if extra:ui.label(text=f'附加常驻贴图 {len(extra)} 张',icon='IMAGE_DATA')
                     ui.label(text=label,icon='PACKAGE')
+                if any(is_body_plan(p) for p in plans):
+                    ui.label(text='构建时自动检查编队、角色展示和剧情，结果见兼容清单',icon='INFO')
                 unique=job_control_groups(plans)
                 for key,rows in unique.items():
                     if len(rows)>1:ui.label(text=f"{key} · 共用按钮「{rows[0]['label']}」· {len(rows)} 个实例 · {len(rows[0]['images'])} 档（含原图）",icon='LINKED')
                 if unique:ui.label(text=f'切换面板  {len(unique)} 个按钮  {(len(unique)+9)//10} 页',icon='WINDOW')
                 for p in plans:
-                    ui.label(text=p['object']+({'AUTO':'  ·  自动映射','SAME':'  ·  统一使用当前造型','RETARGET':'  ·  异骨架/同款自动映射'}.get(p.get('variant',{}).get('mode'),'')),icon='MESH_DATA');ui.label(text=f"{len(p['slots'])} 槽  ·  {len(p['screens'])} 档  ·  {len({c['key'] for c in p['controls']})} 组切换")
+                    ui.label(text=p['object']+({'AUTO':'  ·  自动映射','SAME':'  ·  统一使用当前造型','RETARGET':'  ·  '+('跨目录同款' if p.get('variant',{}).get('kind')=='same_look' else '额外变体')}.get(p.get('variant',{}).get('mode'),'')),icon='MESH_DATA');ui.label(text=f"{len(p['slots'])} 槽  ·  {len(p['screens'])} 档  ·  {len({c['key'] for c in p['controls']})} 组切换")
+                    for notice in p.get('notices',[]):ui.label(text=notice,icon='INFO')
                     if not p.get('variant'):
-                        for notice in p.get('notices',[]):ui.label(text=notice,icon='INFO')
                         weights=p['weight_preview']
                         ui.label(text=f"导出副本 · 忽略低于 0.02 的权重 {weights['filtered_influences']} 项 · 归一 {weights['normalized']} 个顶点",icon='MOD_ARMATURE')
                         if weights['interpolated'] or weights['nearest']:
@@ -409,4 +423,6 @@ def draw_status(box,scene):
         except OSError:msg='读取进度中'
         if JOB and JOB.poll() not in (None,0) and not msg.startswith('失败'):msg='失败 · 查看 worker.log'
         for i in range(0,min(len(msg),100),25):box.label(text=msg[i:i+25],icon='ERROR' if msg.startswith('失败') else 'INFO')
+        if (folder/'compatibility.txt').is_file():
+            box.operator('wm.path_open',text='查看场景兼容清单',icon='TEXT').filepath=str(folder/'compatibility.txt')
         dest=folder/'package';box.operator('wm.path_open',text='打开成品' if dest.exists() else '打开构建目录',icon='FILE_FOLDER').filepath=str(dest if dest.exists() else folder)

@@ -98,7 +98,7 @@ def import_mesh():
         require(sh,'shadow ref')
         setp(mesh,shadow_physics_asset=sh)
     else:
-        require(not phy and not mesh.get_editor_property('shadow_physics_asset'),'unexpected auto-created hair physics')
+        require(not phy and not mesh.get_editor_property('shadow_physics_asset'),'unexpected auto-created mesh physics')
     if plan['post']:
         factory=u.AnimBlueprintFactory()
         setp(factory,target_skeleton=skeleton,parent_class=u.AnimInstance)

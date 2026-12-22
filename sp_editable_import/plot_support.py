@@ -3,22 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 
 try:
-    from .delivery import require
+    from .delivery import is_body_plan, require
 except ImportError:
-    from delivery import require
-
-
-def _candidate_folder(plan: dict) -> Path:
-    """Use only the character's authored SP_Actors folder or local cache."""
-    local = Path(os.environ.get('LOCALAPPDATA', str(Path.home())))
-    actors_dir = Path(plan['root']) / 'SP_Actors'
-    if actors_dir.is_dir():
-        return actors_dir
-    return local / 'SPForge' / 'PlotSources' / plan['source_sha256']
+    from delivery import is_body_plan, require
 
 
 def _hash_file(path: Path) -> str:
@@ -56,18 +46,12 @@ def _needs_actor_route(plan: dict) -> bool:
 
 
 def collect_sources(plans: list[dict], scene) -> dict:
-    """Return story source rows and user-facing notices without reading game paths.
-
-    An explicit scene path must exist. An empty field tries only the documented
-    character-local ``SP_Actors`` folder, then the user's SPForge cache. Actor
-    files are recorded by path and SHA; the isolated worker performs the binary
-    route checks before making any package changes.
-    """
+    """Snapshot authored inputs only. The worker checks live assets on every build."""
     raw = str(getattr(scene, 'sp_plot_dir', '') or '').strip()
     explicit = bool(raw)
     sources_by_plan = []
     notices = []
-    if explicit:
+    if explicit and any(map(is_body_plan, plans)):
         try:
             import bpy
             raw = bpy.path.abspath(raw)
@@ -79,10 +63,10 @@ def collect_sources(plans: list[dict], scene) -> dict:
         folder = None
 
     for plan in plans:
-        if not _needs_actor_route(plan) or not plan.get('post'):
+        if not is_body_plan(plan) or not _needs_actor_route(plan) or not plan.get('post'):
             sources_by_plan.append([])
             continue
-        source_folder = folder if explicit else _candidate_folder(plan).resolve()
+        source_folder = folder if explicit else (Path(plan['root'])/'SP_Actors').resolve()
         rows = []
         if source_folder.is_dir():
             for path in sorted(source_folder.glob('PDA_*PlotActor_Avatar_*.uasset')):
@@ -114,7 +98,7 @@ def collect_sources(plans: list[dict], scene) -> dict:
                 )
         else:
             notices.append(
-                f"{plan.get('object', '角色')}: 没有剧情演员源文件；指定原生后处理的独立 NPC 可能不接管"
+                f"{plan.get('object', '角色')}: 构建时自动匹配剧情演员和共骨架挂件"
             )
     return {
         'sources_by_plan': sources_by_plan,

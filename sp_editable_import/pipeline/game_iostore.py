@@ -20,7 +20,7 @@ from sp_packageid import package_id
 
 _ZERO_KEY = bytes(32)
 _PATCH_RE = re.compile(r'_(\d+)_P\.utoc$', re.IGNORECASE)
-_EXCLUDED_DIR_NAMES = frozenset({'auroramods', '~mods'})
+_EXCLUDED_DIR_NAMES = frozenset({'auroramods', '~mods', 'mods', '~mod', 'mod', 'sp_mods'})
 _CONTENT_MARKER = '/silverpalace/content/'
 
 _BCRYPT_ALG_HANDLE = ctypes.c_void_p
@@ -217,6 +217,7 @@ def _engine_oodle_dirs(engine_path: Path) -> list[Path]:
             break
     return [
         root / 'Engine' / 'Binaries' / 'Win64',
+        root / 'Engine' / 'Binaries' / 'DotNET' / 'AutomationTool',
         root / 'Engine' / 'Plugins' / 'Compression' / 'OodleData' / 'Binaries' / 'Win64',
         root / 'Engine' / 'Binaries' / 'ThirdParty' / 'Oodle' / 'Win64',
     ]
@@ -235,10 +236,10 @@ def find_oodle_dll(
         return _find_oodle_in_dir(p) if p.is_dir() else None
 
     search_dirs: list[Path] = []
-    if fmodel_output:
-        search_dirs.append(fmodel_output / '.data')
     if engine:
         search_dirs.extend(_engine_oodle_dirs(Path(engine)))
+    if fmodel_output:
+        search_dirs.append(fmodel_output / '.data')
     program_files = os.environ.get('PROGRAMFILES')
     if program_files:
         ue_default = Path(program_files) / 'Epic Games' / 'UE_5.4'
@@ -550,7 +551,7 @@ class GameIoStore:
         ):
             if sub.is_dir() and sub not in roots:
                 roots.append(sub)
-        if not roots and self.game_dir.is_dir():
+        if not roots and self.game_dir.is_dir() and self.game_dir.name.casefold() == 'paks':
             roots.append(self.game_dir)
         return roots
 
@@ -564,7 +565,7 @@ class GameIoStore:
                 if not p.with_suffix('.ucas').is_file():
                     continue
                 rp = p.resolve()
-                if rp not in seen:
+                if rp.is_relative_to(root.resolve()) and not _is_player_mod_path(rp) and rp not in seen:
                     seen.add(rp)
                     utoc_paths.append(p)
         utoc_paths.sort(key=lambda p: (-patch_priority(p), p.name.lower()))

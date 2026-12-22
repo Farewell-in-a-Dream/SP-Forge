@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""SP Forge 1.4.15, Blender 5.0 extension."""
+"""SP Forge 1.5.0, Blender 5.0 extension."""
 from pathlib import Path
 import bpy,json,re
 from bpy.props import StringProperty,BoolProperty,EnumProperty,CollectionProperty
@@ -174,7 +174,15 @@ class SPConfig(bpy.types.Panel):
             bg.prop(sc,'sp_panel_opacity',slider=True)
             bg.label(text='等比铺满，居中裁切，随包分发',icon='INFO')
         else:bg.label(text='留空使用默认底色。支持 PNG / JPG')
-        for k in ('sp_build_name','sp_output','sp_engine','sp_python','sp_extra_variants','sp_plot_dir','sp_keep','sp_check'):ui.prop(sc,k)
+        for k in ('sp_build_name','sp_output','sp_engine','sp_python'):ui.prop(sc,k)
+        variants=ui.column(align=True)
+        variants.enabled=sc.sp_variants!='OFF'
+        variants.prop(sc,'sp_search_cross_directory')
+        variants.prop(sc,'sp_extra_variants')
+        if not variants.enabled:ui.label(text='仅指定网格，已忽略变体搜索和额外目标',icon='INFO')
+        ui.prop(sc,'sp_plot_dir')
+        ui.label(text='自动检查编队、角色展示和剧情兼容',icon='INFO')
+        for k in ('sp_keep','sp_check'):ui.prop(sc,k)
 
 CLASSES=(*graph.CLASSES,SPFile,SPDirectory,SPImport,SPSelectParts,SPSelect,SPPart,SPRefresh,SP_OT_view,build.SPBuild,build.SPTexturePack,build.SPCheck,SPMain,SPConfig)
 PROPS=dict(sp_folder=StringProperty(subtype='DIR_PATH'),sp_files=CollectionProperty(type=SPFile),sp_build_name=StringProperty(name='包名',default=''),
@@ -188,8 +196,10 @@ PROPS=dict(sp_folder=StringProperty(subtype='DIR_PATH'),sp_files=CollectionPrope
     sp_batch=BoolProperty(name='同时打包其他选中网格',default=False),sp_show_slots=BoolProperty(),sp_last=StringProperty(),sp_keep=BoolProperty(name='保留中间 FBX'),
     sp_check=BoolProperty(name='在 UE 中测试面板',default=True),sp_output=StringProperty(name='输出目录',subtype='DIR_PATH'),
     sp_engine=StringProperty(name='UE 5.4',subtype='DIR_PATH',default=build.default_engine()),sp_python=StringProperty(name='Python',subtype='FILE_PATH',default=build.default_python()),
+    sp_search_cross_directory=BoolProperty(name='自动搜索跨目录变体',default=False,
+        description='在角色目录和对应 Boss 目录搜索同款身体网格，不影响同目录 State。仅导出指定网格时忽略'),
     sp_extra_variants=StringProperty(name='额外变体网格',default='',description='可选额外目标 .uemodel 路径（分号或换行分隔），用于跨目录或异骨架变体自动折叠与共面板'),
-    sp_plot_dir=StringProperty(name='剧情资产目录',subtype='DIR_PATH',default='',description='可选本地剧情 PDA 目录；留空时自动从本机游戏容器提取'),
+    sp_plot_dir=StringProperty(name='剧情资产目录',subtype='DIR_PATH',default='',description='可选的本地剧情和编队资产目录。未指定时自动查找原生资源'),
     sp_textures=EnumProperty(name='贴图',items=[('ALL','完整打包','角色目录 Textures 全部 PNG，自动排除像素总数小于 256×256 的小图'),('CHANGED','仅改动','对照导入时记录的内容哈希'),('NONE','仅网格','不覆盖原贴图'),('BOUND','仅所选部件贴图','仅收集所选网格材质实例 JSON 引用的本地 PNG 及配色，未导出的贴图沿用游戏原图')],default='ALL'))
 
 def menu(self,ctx):self.layout.operator('spforge.folder',text='白银之城 · 选择角色目录',icon='FILE_FOLDER')

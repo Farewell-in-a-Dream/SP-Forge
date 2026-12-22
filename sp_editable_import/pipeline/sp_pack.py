@@ -6,7 +6,7 @@ from sp_profile import as_sp_mesh,preflight,versions
 from sp_global import _parse_name_batch
 from sp_packageid import _cityhash64_package as city, _hash_pair, _shift_mix, _K2, _MASK64, package_id
 from inspect_body import blake3
-from hair_profile import COMPONENT_SETTINGS, DYNAMIC_OPERATION, DYNAMIC_PARAMS, DYNAMIC_SLOTS, hair_slots, verify_hair_profile
+from hair_profile import COMPONENT_SETTINGS, DYNAMIC_OPERATION, DYNAMIC_PARAMS, DYNAMIC_SLOTS, render_profile, render_slots, verify_render_profile
 from hair_sampling import NIAGARA_VERSION, SAMPLING_TYPES, build_sampling_regions, encode_sampling
 import json, sys, shutil, zipfile
 
@@ -53,9 +53,9 @@ def make_mesh(a,screens,physics,plan=None):
  if plan and plan.get('physics_chains'):
   from physics_order import append_chains
   e=append_chains(e,p,names,plan,old['first'])
- hair=plan.get('hair_profile') if plan else None
- if hair is not None:
-  check(list(screens)==hair['screens'] and physics==hair['rendering'],'hair LOD or rendering reference differs from source')
+ render=render_profile(plan)
+ if render is not None:
+  check(list(screens)==render['screens'] and physics==render['rendering'],'render LOD or rendering reference differs from source')
  def fid(s):
   if s in names:return names.index(s)
   if s not in new:new.append(s)
@@ -73,17 +73,17 @@ def make_mesh(a,screens,physics,plan=None):
  orders=b'\1'*m
  settings=dict.fromkeys(('bSetCastInsetShadow','bShadowGroupRoot','bNeverCullShadow','bUseHalfVectorFactor'),True)
  manual_sort=True
- absent=set(hair.get('absent',())) if hair else set()
- empty=set(hair.get('empty',())) if hair else set()
+ absent=set(render.get('absent',())) if render else set()
+ empty=set(render.get('empty',())) if render else set()
  dynamic_slots=b''
  sampling_data=None
  lo=old['first'];start,end=lo['start'],lo['end'];lod_bytes=e[start:end]
- if hair is not None:
-  check([s[0] for s in old['slots']]==[s['slot'] for s in plan['slots']],'hair slot order differs from plan')
-  resolved=hair_slots(plan)
+ if render is not None:
+  check([s[0] for s in old['slots']]==[s['slot'] for s in plan['slots']],'render slot order differs from plan')
+  resolved=render_slots(plan)
   orders=bytes(s['render_order'] for s in resolved)
-  settings=hair['component_settings']
-  manual_sort=hair['manual_sort']
+  settings=render['component_settings']
+  manual_sort=render['manual_sort']
   items=[]
   for slot in resolved:
    parameters=[]
@@ -102,10 +102,10 @@ def make_mesh(a,screens,physics,plan=None):
    if flags is not None:
     struct.pack_into('<II',sections,section['visibility_offset']-start,flags['bCastShadow'],flags['bVisibleInRayTracing'])
   lod_bytes=bytes(sections)
-  sampling=hair.get('sampling')
+  sampling=render.get('sampling')
   if sampling is not None:
    check(versions(a).get(NIAGARA_VERSION,(None,))[0]==1,'expected UE 5.4 Niagara skeletal sampling version')
-   regions=build_sampling_regions(sampling,plan['slots'],resolved,sec,old['bones'])
+   regions=build_sampling_regions(sampling,plan['slots'],resolved,lo,old['bones'],e)
    sampling_data=encode_sampling(regions,nl,tag,name)
 
  # Use the edited mesh bounds for all sections and regenerated LODs.
@@ -117,8 +117,8 @@ def make_mesh(a,screens,physics,plan=None):
  for k in z:
   if k=='LODInfo':
    properties+=arr('LODCenterPoints','LODCenterPoint',nl,perlod*nl)
-   properties+=replace(k,make_lod_fields(z[k][-1],names,screens,m,hair['cpu_access'] if hair is not None else None))
-  elif k=='SamplingInfo' and hair is not None and sampling_data is None:
+   properties+=replace(k,make_lod_fields(z[k][-1],names,screens,m,render['cpu_access'] if render is not None else None))
+  elif k=='SamplingInfo' and render is not None and sampling_data is None:
    continue  # No authored sampling information. Discard the cooker’s one-LOD template.
   elif k=='SamplingInfo' and sampling_data is not None:
    check(z[k][3]==list(SAMPLING_TYPES) and z[k][4]==0,'unexpected source SamplingInfo tag')
@@ -152,7 +152,7 @@ def make_mesh(a,screens,physics,plan=None):
  h[1]=len(header);struct.pack_into('<13I',header,0,*h);result=as_sp_mesh(bytes(header)+export+a[-4:])
  d=decode(result);check(d['first']['sha256']==hashlib.sha256(lod_bytes).hexdigest() and d['slots']==old['slots'] and d['n']==nl,'mesh mismatch')
  preflight(result,d)
- if hair is not None:verify_hair_profile(result,plan,decoded=d)
+ if render is not None:verify_render_profile(result,plan,decoded=d)
  return result,paths
 
 def store_rows(a):

@@ -62,7 +62,9 @@ class R:
        visibility_offset=visibility_offset,bCastShadow=bool(shadow),bVisibleInRayTracing=bool(rt)));nv+=n;tri+=tris
   active=self.arr(2);size=self.i();stream=self.p
   self.skip(2);width=self.skip(1)[0];check(width in (2,4),'invalid indices');ib=self.buf(width,tri*3);indices=memoryview(ib).cast('H' if width==2 else 'I')
+  index_offset=self.p-len(ib)
   check(self.f('II')==(12,nv),'invalid positions');pos=self.buf(12,nv)
+  position_offset=self.p-len(pos)
   for s in sec:
    ii=s['idx'];lo=s['first'];hi=lo+s['verts'];subset=indices[ii:ii+s['triangles']*3];check(lo<=min(subset) and max(subset)<hi,'index out of section')
    axes=list(zip(*struct.iter_unpack('<fff',pos[lo*12:hi*12])));check(all(math.isfinite(x) for row in axes for x in row),'NaN')
@@ -71,7 +73,8 @@ class R:
   self.skip(2);variable,maxinf,nweights,nverts,ix16,w16=self.f('6I');check(nverts==nv,'skin vertex count');skin=self.buf(1,nweights*(2+ix16+w16));self.skip(2);nlook=self.i();table=self.buf(4,nlook)
   report=audit_skin(sec,nv,variable,maxinf,ix16,w16,skin,table) if inspect_skin else None
   self.skip(2);check(self.f('II')==(4,nv),'colors');self.buf(4,nv);check(self.f('4I')==(0,0,0,0),'unexpected weights, ray tracing, morph or attributes');check(self.skip(2)==b'\5\1','unexpected half edges');check(self.p-stream==size,f'stream size {self.p-stream} vs {size}')
-  return dict(start=start,end=self.p,triangles=tri,vertices=nv,uv=uv,sections=sec,skin=report,sha256=hashlib.sha256(self.b[start:self.p]).hexdigest())
+  return dict(start=start,end=self.p,triangles=tri,vertices=nv,uv=uv,sections=sec,skin=report,sha256=hashlib.sha256(self.b[start:self.p]).hexdigest(),
+              index_offset=index_offset,index_width=width,position_offset=position_offset)
 
 def decode(a,game=True):
  h,names,objs,e,bulk=getbody(a);z,stop=tags(e,names);r=R(e,stop);check(r.skip(6)==b'\0'*4+b'\x05\0','expected cooked strip');r.skip(56);mats=[]

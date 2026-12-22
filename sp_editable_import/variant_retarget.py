@@ -19,8 +19,10 @@ import hashlib
 import math
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 try:
     from .delivery import require, resolve_source, valid_pkg
@@ -128,10 +130,11 @@ def parse_extra_variant_paths(raw: str, *, abspath_fn=None) -> list[Path]:
 
 def _quat_to_rot3(q) -> np.ndarray:
     """Convert UEFormat/v10 quaternion (x, y, z, w) to a 3x3 rotation matrix."""
+    import numpy as np
+
     x, y, z, w = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
     n = math.sqrt(x * x + y * y + z * z + w * w)
-    if n < 1e-12:
-        return np.eye(3, dtype=np.float64)
+    require(math.isfinite(n) and n > 1e-7, '骨骼旋转四元数异常')
     x, y, z, w = x / n, y / n, z / n, w / n
     return np.array([
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
@@ -141,6 +144,8 @@ def _quat_to_rot3(q) -> np.ndarray:
 
 
 def _rot_angle_deg(r1: np.ndarray, r2: np.ndarray) -> float:
+    import numpy as np
+
     trace = float(np.trace(r1.T @ r2))
     cos_val = max(-1.0, min(1.0, (trace - 1.0) * 0.5))
     return math.degrees(math.acos(cos_val))
@@ -148,19 +153,27 @@ def _rot_angle_deg(r1: np.ndarray, r2: np.ndarray) -> float:
 
 def compute_world_rest_transforms(bones) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Compute model-space rest-pose position (meters) and 3x3 rotation per bone."""
+    import numpy as np
+
     positions: dict[str, np.ndarray] = {}
     rotations: dict[str, np.ndarray] = {}
+    names: set[str] = set()
     for idx, bone in enumerate(bones):
+        low = bone.name.casefold()
+        require(low and low not in names, '目标或源骨架存在重复骨名：' + bone.name)
+        names.add(low)
         local_rot = _quat_to_rot3(bone.rotation)
         local_pos = np.array(bone.position, dtype=np.float64)
+        require(np.isfinite(local_pos).all(), '骨骼静置位移无效：' + bone.name)
         parent_idx = int(bone.parent_index)
+        require(-1 <= parent_idx < idx, f'骨骼父级顺序异常：{bone.name} -> {parent_idx}')
         if parent_idx < 0:
             rotations[bone.name] = local_rot
             positions[bone.name] = local_pos
         else:
-            require(parent_idx < idx, f'骨骼父级顺序异常：{bone.name} -> {parent_idx}')
             parent_name = bones[parent_idx].name
             parent_rot = rotations[parent_name]
+            # As in bridge.create_rig, v10 translations already include ancestor scales.
             rotations[bone.name] = parent_rot @ local_rot
             positions[bone.name] = positions[parent_name] + parent_rot @ local_pos
     return positions, rotations
@@ -178,6 +191,12 @@ def check_rest_pose_compatibility(
     Raises ValueError naming the exact offending bone(s), rotation diff (deg), and
     position diff (mm) when any core torso/limb/foot bone exceeds thresholds.
     """
+    import numpy as np
+
+    require(
+        all(math.isfinite(x) and x > 0 for x in (max_core_angle_deg, max_core_pos_mm)),
+        '核心骨骼静置姿势容差必须为正数',
+    )
     src_pos, src_rot = compute_world_rest_transforms(src_bones)
     dst_pos, dst_rot = compute_world_rest_transforms(dst_bones)
     common_core = sorted(
@@ -185,18 +204,24 @@ def check_rest_pose_compatibility(
         if is_core_humanoid_bone(name)
     )
     require(bool(common_core), '目标变体与源网格没有共同的核心人体骨骼，无法自动折叠适配')
+    if any(is_core_humanoid_bone(name) and name.casefold() != 'root' for name in src_pos):
+        require(any(name.casefold() != 'root' for name in common_core),
+                '目标变体与源网格缺少共同的人体关节，无法自动折叠适配')
 
     violations = []
     max_angle = 0.0
     max_pos_mm = 0.0
     worst_bone = common_core[0]
+    worst_score = -1.0
     for name in common_core:
         angle = _rot_angle_deg(src_rot[name], dst_rot[name])
         pos_mm = float(np.linalg.norm(src_pos[name] - dst_pos[name])) * 1000.0
-        if angle > max_angle or (abs(angle - max_angle) < 1e-6 and pos_mm > max_pos_mm):
-            max_angle = angle
-            max_pos_mm = pos_mm
+        max_angle = max(max_angle, angle)
+        max_pos_mm = max(max_pos_mm, pos_mm)
+        score = max(angle / max_core_angle_deg, pos_mm / max_core_pos_mm)
+        if score > worst_score:
             worst_bone = name
+            worst_score = score
         if angle > max_core_angle_deg or pos_mm > max_core_pos_mm:
             violations.append((angle, pos_mm, name))
 
@@ -252,21 +277,23 @@ def fold_vertex_weights(
     folded_bones_used: set[str] = set()
     max_sum_error = 0.0
     for row in weight_rows:
-        before_sum = 0.0
+        values = []
         merged: dict[str, float] = {}
         changed = False
         for bone_name, weight in row.items():
             w = float(weight)
-            if w <= 0.0:
+            require(math.isfinite(w) and w >= 0.0, '顶点权重无效：' + bone_name)
+            if not w:
                 continue
-            before_sum += w
+            values.append(w)
             target = fold_map.get(bone_name, bone_name)
             if target != bone_name:
                 changed = True
                 folded_bones_used.add(bone_name)
             require(target in valid_dst_bones, f'顶点权重引用了目标骨架不存在的骨骼：{bone_name} -> {target}')
             merged[target] = merged.get(target, 0.0) + w
-        after_sum = sum(merged.values())
+        before_sum = math.fsum(values)
+        after_sum = math.fsum(merged.values())
         max_sum_error = max(max_sum_error, abs(after_sum - before_sum))
         if changed:
             affected_vertices += 1
@@ -284,56 +311,64 @@ def retarget_physics_chains(
     dst_bone_names: set[str],
     fold_map: dict[str, str],
 ) -> tuple[list[dict], list[str]]:
-    """Remap custom physics chain parent bones to valid target ancestors."""
+    """Remap custom physics chain parents and collision drivers to valid native bones."""
     retargeted = []
     notices = []
+    reserved = {name.casefold() for name in dst_bone_names}
     for chain in chains or ():
         item = copy.deepcopy(chain)
-        parent = item.get('parent', '')
-        if parent and parent not in dst_bone_names:
-            mapped = fold_map.get(parent)
-            if mapped and mapped in dst_bone_names:
-                item['parent'] = mapped
-                notices.append(f"物理链 {item['bones'][0]} 挂点 {parent} → 自动折叠至祖先骨 {mapped}")
-            else:
-                notices.append(f"物理链 {item['bones'][0]} 原挂点 {parent} 不在目标骨架中，已跳过该物理链")
-                continue
+        export_bones = item['bones']
+        snapshot_bones = item.get('source_bones', export_bones)
+        require(export_bones and len(snapshot_bones) == len(export_bones), '物理链骨名清单无效')
+        for source, dest in zip(snapshot_bones, export_bones, strict=True):
+            names = {source.casefold(), dest.casefold()}
+            require(all(names) and names.isdisjoint(reserved),
+                    '物理链自定义骨与目标原骨或其他链重名：' + source + ' / ' + dest)
+            reserved.update(names)
+        parent = item['parent']
+        mapped = fold_map.get(parent, parent)
+        require(mapped in dst_bone_names, f'物理链 {export_bones[0]} 的挂点 {parent} 无可用目标骨骼')
+        item['parent'] = mapped
+        if mapped != parent:
+            notices.append(f'物理链 {export_bones[0]} 挂点 {parent} → 自动折叠至祖先骨 {mapped}')
+        for sphere in item.get('spheres', ()):
+            driver = sphere['bone']
+            mapped = fold_map.get(driver, driver)
+            require(mapped in dst_bone_names, f'物理链 {export_bones[0]} 的碰撞球跟随骨 {driver} 无可用目标骨骼')
+            # center_cm is in component rest space. The UE commandlet computes the
+            # target bone-local offset from the new bind pose, so keep this center.
+            sphere['bone'] = mapped
+            if mapped != driver:
+                notices.append(f'物理链 {export_bones[0]} 碰撞球 {driver} → 自动折叠至祖先骨 {mapped}')
         retargeted.append(item)
     return retargeted, notices
 
 
-def _match_native_slot_index(
-    base_name: str,
-    dst_names: list[str],
-    used: set[int],
-    *,
-    allow_fuzzy_stem: bool,
-) -> int | None:
-    """Match a base native slot name onto target native slots deterministically."""
-    # 1) Exact match
-    for j, name in enumerate(dst_names):
-        if j not in used and name == base_name:
-            return j
-    # 2) Case-insensitive exact match
-    low = base_name.casefold()
-    for j, name in enumerate(dst_names):
-        if j not in used and name.casefold() == low:
-            return j
-    if not allow_fuzzy_stem:
-        return None
-    # 3) Single-digit suffix normalization only when same slot count (e.g. Body01_B01 <-> Body01_B)
-    stem = re.sub(r'01$', '', low)
-    cands = [j for j, name in enumerate(dst_names) if j not in used and re.sub(r'01$', '', name.casefold()) == stem]
-    if len(cands) == 1:
-        return cands[0]
-    return None
-
-
-def _pick_fallback_skin_slot(dst_native_slots: list[dict]) -> int:
-    for j, row in enumerate(dst_native_slots):
-        if 'skin' in row['name'].casefold():
-            return j
-    return 0
+def match_native_slots(base_names: list[str], dst_names: list[str]) -> dict[int, int]:
+    """Match native slot names, reserving exact names before any suffix normalization."""
+    base_names = [name.casefold() for name in base_names]
+    dst_names = [name.casefold() for name in dst_names]
+    require(len(set(base_names)) == len(base_names) and len(set(dst_names)) == len(dst_names),
+            '源或目标变体存在重复的原生槽名')
+    dst_by_name = {name: j for j, name in enumerate(dst_names)}
+    matched = {i: dst_by_name[name] for i, name in enumerate(base_names) if name in dst_by_name}
+    if len(base_names) == len(dst_names):
+        # Some variants omit the trailing 01 from a slot name. Only use this
+        # convention when both unmatched sides identify exactly one counterpart.
+        base_stems = defaultdict(list)
+        dst_stems = defaultdict(list)
+        used_dst = set(matched.values())
+        for i, name in enumerate(base_names):
+            if i not in matched:
+                base_stems[re.sub(r'01$', '', name)].append(i)
+        for j, name in enumerate(dst_names):
+            if j not in used_dst:
+                dst_stems[re.sub(r'01$', '', name)].append(j)
+        for stem, indices in base_stems.items():
+            targets = dst_stems.get(stem, ())
+            if len(indices) == len(targets) == 1:
+                matched[indices[0]] = targets[0]
+    return matched
 
 
 def build_retargeted_slots_and_controls(
@@ -352,28 +387,38 @@ def build_retargeted_slots_and_controls(
     - Added switchable slots are appended after target native slots with remapped
       visibility_source_index, target native MI where matched, and remapped control slot indices.
     """
-    del variant_tag, target_character
+    del target_character
     base_slots = base_plan['slots']
     base_native = int(base_plan.get('native_slots', base_plan['original_slots']))
-    base_orig_delta = int(base_plan['original_slots']) - base_native
+    base_original = int(base_plan['original_slots'])
     dst_native_count = len(dst_native_slots)
+    require(0 < base_native <= base_original <= len(base_slots), '源变体原槽数量无效')
     require(dst_native_count > 0, '目标变体缺少原生材质槽')
-    dst_names = [row['name'] for row in dst_native_slots]
-    same_count = dst_native_count == base_native
+    native_matches = match_native_slots(
+        [row['slot'] for row in base_slots[:base_native]],
+        [row['name'] for row in dst_native_slots],
+    )
+    slot_remap = dict(native_matches)
+    matched_base_for_dst = {j: i for i, j in native_matches.items()}
 
-    slot_remap: dict[int, int] = {}
-    used_dst: set[int] = set()
-    matched_base_for_dst: dict[int, int] = {}
-
-    for i in range(base_native):
-        j = _match_native_slot_index(base_slots[i]['slot'], dst_names, used_dst, allow_fuzzy_stem=same_count)
-        if j is not None:
-            used_dst.add(j)
-            matched_base_for_dst[j] = i
-            slot_remap[i] = j
+    def visibility_target(old_index):
+        if old_index in native_matches:
+            return native_matches[old_index]
+        old_origin = base_slots[old_index].get('visibility_source_index')
+        if old_origin in native_matches:
+            return native_matches[old_origin]
+        material = base_slots[old_index]['material'].casefold()
+        candidates = {
+            j for i, j in native_matches.items()
+            if base_slots[i]['material'].casefold() == material
+        }
+        candidates.update(
+            j for j, row in enumerate(dst_native_slots)
+            if row['material_path'].casefold() == material
+        )
+        return next(iter(candidates)) if len(candidates) == 1 else None
 
     new_slots: list[dict] = []
-    fallback_skin_idx = _pick_fallback_skin_slot(dst_native_slots)
 
     # 1) Emit all target native slots [0 .. dst_native_count - 1]
     for j, dst_row in enumerate(dst_native_slots):
@@ -387,44 +432,79 @@ def build_retargeted_slots_and_controls(
                 slot=dst_row['name'],
                 material=dst_row['material_path'],
                 source_index=None,
-                source_parts=[],
                 tris=1,
                 placeholder=True,
             )
         new_slots.append(row)
 
-    # 2) Preserve any non-placeholder base native slots that did not exist in target
+    # 2) Preserve unmatched source geometry, keeping empty slots when they are
+    # still needed by a palette or are a material origin for an added slot.
+    referenced = {
+        i for ctrl in base_plan.get('controls', ()) if ctrl.get('kind') == 'texture'
+        for i in ctrl['slots']
+    }
+    added_materials = {row['material'].casefold() for row in base_slots[base_native:]}
+    matched_materials = {base_slots[i]['material'].casefold() for i in native_matches}
+    for row in base_slots[base_native:]:
+        origin = row.get('visibility_source_index')
+        if origin is not None:
+            require(type(origin) is int and 0 <= origin < base_native,
+                    '附加槽的源原生槽无效：' + row['slot'])
+            referenced.add(origin)
     unmatched_native_extra = 0
     for i in range(base_native):
         if i in slot_remap:
             continue
-        if base_slots[i].get('placeholder'):
-            continue
         row = copy.deepcopy(base_slots[i])
+        material = row['material'].casefold()
+        if (row.get('placeholder') and i not in referenced and
+                (material not in added_materials or material in matched_materials)):
+            continue
+        origin = visibility_target(i)
+        if origin is None:
+            row.pop('visibility_source_index', None)
+        else:
+            row['visibility_source_index'] = origin
         new_idx = len(new_slots)
         slot_remap[i] = new_idx
         new_slots.append(row)
         unmatched_native_extra += 1
 
     # 3) Append all added slots [base_native .. len(base_slots) - 1]
-    base_mi_to_dst_mi = {
-        base_slots[src_i]['material']: dst_native_slots[dst_j]['material_path']
-        for dst_j, src_i in matched_base_for_dst.items()
-    }
+    material_targets = defaultdict(set)
+    for i, j in slot_remap.items():
+        material_targets[base_slots[i]['material'].casefold()].add(new_slots[j]['material'])
     for k in range(base_native, len(base_slots)):
         row = copy.deepcopy(base_slots[k])
+        if k >= base_original and variant_tag:
+            # The shared panel identifies switchable sections by their slot
+            # names. A distinct target route needs distinct added slot names.
+            identity = row.get('uid') or row['slot']
+            suffix = hashlib.sha256(f'{variant_tag}:{identity}'.encode()).hexdigest()[:22]
+            row['slot'] = 'SP_P' + suffix + 'X'
         new_idx = len(new_slots)
         slot_remap[k] = new_idx
-        if 'visibility_source_index' in row and row['visibility_source_index'] is not None:
-            old_vis = int(row['visibility_source_index'])
-            mapped_vis = slot_remap.get(old_vis)
-            if mapped_vis is None or mapped_vis >= dst_native_count:
-                mapped_vis = fallback_skin_idx
-            row['visibility_source_index'] = mapped_vis
-        if row.get('material') in base_mi_to_dst_mi:
-            row['material'] = base_mi_to_dst_mi[row['material']]
+        old_vis = row.get('visibility_source_index')
+        if old_vis is not None:
+            mapped_vis = visibility_target(old_vis)
+            if mapped_vis is None:
+                row.pop('visibility_source_index')
+            else:
+                row['visibility_source_index'] = mapped_vis
+        material = row['material'].casefold()
+        # Prefer the source native slot recorded for this added slot. Several
+        # original slots may share one MI but map to different target MIs.
+        if (old_vis in slot_remap and
+                base_slots[old_vis]['material'].casefold() == material):
+            row['material'] = new_slots[slot_remap[old_vis]]['material']
+        else:
+            materials = material_targets[material]
+            require(len(materials) <= 1, '附加槽材质对应多个目标原槽，请指定唯一来源：' + row['slot'])
+            if materials:
+                row['material'] = next(iter(materials))
         new_slots.append(row)
 
+    require(len({s['slot'].casefold() for s in new_slots}) == len(new_slots), '变体材质槽名重复')
     for idx, slot in enumerate(new_slots):
         slot['import_name'] = f'SPF_{idx:03d}X'
 
@@ -433,17 +513,25 @@ def build_retargeted_slots_and_controls(
     for ctrl in base_plan.get('controls', ()):
         c = copy.deepcopy(ctrl)
         if 'slots' in c:
-            c['slots'] = [slot_remap[i] for i in c['slots'] if i in slot_remap]
+            require(c['slots'] and all(i in slot_remap for i in c['slots']),
+                    '变体无法保留控件的所有槽位：' + c['key'])
+            c['slots'] = [slot_remap[i] for i in c['slots']]
+        if c.get('kind') == 'texture':
+            materials = {new_slots[i]['material'] for i in c['slots']}
+            require(len(materials) == 1, '同一配色对应多个目标材质实例，请拆分配色：' + c['key'])
+            c['material'] = next(iter(materials))
         if 'choices' in c:
             for ch in c['choices']:
                 if 'slots' in ch:
-                    ch['slots'] = [slot_remap[i] for i in ch['slots'] if i in slot_remap]
+                    require(all(i in slot_remap for i in ch['slots']), '变体无法保留服装组槽位：' + c['key'])
+                    ch['slots'] = [slot_remap[i] for i in ch['slots']]
         new_controls.append(c)
 
     new_native_slots = dst_native_count
-    new_original_slots = dst_native_count + unmatched_native_extra + max(0, base_orig_delta)
-    if new_original_slots > len(new_slots):
-        new_original_slots = len(new_slots)
+    new_original_slots = dst_native_count + unmatched_native_extra + base_original - base_native
+    original_materials = {s['material'] for s in new_slots[:new_original_slots]}
+    require(all(s['material'] in original_materials for s in new_slots[new_original_slots:]),
+            '变体新增槽缺少对应的原槽材质实例')
 
     return new_slots, new_controls, new_original_slots, new_native_slots, slot_remap
 
@@ -488,20 +576,37 @@ def apply_retarget_to_snapshot(obj, rig, plan: dict, face_indices: np.ndarray) -
     Never modifies the user's scene .blend.
     """
     import bpy
+    import numpy as np
     from mathutils import Matrix, Quaternion
     try:
+        from .skin_weights import EPS
         from .v10 import read_v10
     except ImportError:
+        from skin_weights import EPS
         from v10 import read_v10
 
     spec = plan['variant']
     require(spec.get('mode') == 'RETARGET', '仅 RETARGET 变体可调用骨架折叠适配')
-    target_path = (Path(plan['root']) / plan['character_path']).resolve(strict=True)
+    source_root = Path(spec['source_root']).resolve(strict=True)
+    source_path = (source_root / spec['source']).resolve(strict=True)
+    require(source_path.is_relative_to(source_root) and source_path.suffix.casefold() == '.uemodel',
+            '变体源网格路径超出角色目录')
+    with source_path.open('rb') as stream:
+        require(hashlib.file_digest(stream, 'sha256').hexdigest() == spec['source_sha256'],
+                '导出期间源网格 .uemodel 已变动')
+
+    target_root = Path(plan['root']).resolve(strict=True)
+    target_path = (target_root / plan['character_path']).resolve(strict=True)
+    require(target_path.is_relative_to(target_root) and target_path.suffix.casefold() == '.uemodel',
+            '目标变体路径超出角色目录')
     raw = target_path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == plan['source_sha256'], '导出期间目标变体 .uemodel 已变动')
-    _, target = read_v10(raw, 0.01)
+    leaf, target = read_v10(raw, 0.01)
+    require(leaf == plan['object'] and target.skeleton and target.skeleton.bones, '目标变体骨架无效')
     dst_bones = target.skeleton.bones
     dst_names = {b.name for b in dst_bones}
+    native = [[b.name, dst_bones[b.parent_index].name if b.parent_index >= 0 else ''] for b in dst_bones]
+    require(native == plan['native_bones'], '目标变体骨架与预检不一致')
 
     fold_map: dict[str, str] = dict(spec.get('fold_map') or {})
     # Preserve custom physics chain bone names (not native bones; appended after native rebuild)
@@ -510,6 +615,11 @@ def apply_retarget_to_snapshot(obj, rig, plan: dict, face_indices: np.ndarray) -
     for chain in physics_chains:
         custom_bone_names.update(chain.get('source_bones', chain.get('bones', ())))
     valid_target_groups = dst_names | custom_bone_names
+    source_names = set(rig.data.bones.keys())
+    require(custom_bone_names <= source_names and not (custom_bone_names & dst_names),
+            '变体快照的新增物理骨缺失或与目标原骨重名')
+    require(set(fold_map) == source_names - custom_bone_names - dst_names and set(fold_map.values()) <= dst_names,
+            '变体源骨架与折叠映射不一致')
 
     # 1) Capture custom physics bones' world head/tail/roll before rebuilding native skeleton
     saved_custom_bones: dict[str, tuple[tuple[float, float, float], tuple[float, float, float], float, str]] = {}
@@ -521,8 +631,7 @@ def apply_retarget_to_snapshot(obj, rig, plan: dict, face_indices: np.ndarray) -
                 chain_src = chain.get('source_bones', chain.get('bones', ()))
                 for idx, bname in enumerate(chain_src):
                     eb = rig.data.edit_bones.get(bname)
-                    if eb is None:
-                        continue
+                    require(eb is not None, '变体快照缺少物理骨：' + bname)
                     parent_name = chain['parent'] if idx == 0 else chain_src[idx - 1]
                     saved_custom_bones[bname] = (
                         tuple(eb.head),
@@ -536,31 +645,38 @@ def apply_retarget_to_snapshot(obj, rig, plan: dict, face_indices: np.ndarray) -
 
     # 2) Fold vertex group weights on obj from missing source bones onto nearest valid target ancestors
     mesh = obj.data
-    vg_names = {g.index: g.name for g in obj.vertex_groups}
+    # A helper group that happens to have a target-only bone name was not part
+    # of the source skin. Do not give it a new influence during the rebuild.
+    vg_names = {g.index: g.name for g in obj.vertex_groups if g.name in source_names}
     raw_rows: list[dict[str, float]] = []
     for v in mesh.vertices:
         row: dict[str, float] = {}
         for g in v.groups:
-            if g.weight > 0.0 and g.group in vg_names:
+            if g.weight != 0.0 and g.group in vg_names:
                 name = vg_names[g.group]
-                # Only fold groups belonging to the rig or fold_map; ignore stray non-deform helper groups
-                if name in valid_target_groups or name in fold_map:
-                    row[name] = row.get(name, 0.0) + float(g.weight)
+                row[name] = row.get(name, 0.0) + float(g.weight)
         raw_rows.append(row)
 
     folded_rows, fold_stats = fold_vertex_weights(raw_rows, fold_map, valid_target_groups)
 
-    # Clear and rewrite vertex groups cleanly so zero stale/removed bone groups survive
-    obj.vertex_groups.clear()
-    by_bone: dict[str, list[tuple[int, float]]] = defaultdict(list)
+    # Source face weights have already passed the paint cutoff and were repaired
+    # before retargeting. Retain even small resulting weights and only normalize
+    # the float rounding introduced by folding before storing them in Blender.
+    used_vertices = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get('vertex_index', used_vertices)
+    used = set(np.unique(used_vertices).tolist())
+    by_bone = defaultdict(lambda: defaultdict(list))
     for vi, row in enumerate(folded_rows):
+        total = math.fsum(row.values())
+        if vi in used:
+            require(abs(total - 1.0) <= EPS, f'变体折叠后顶点 {vi} 的权重和无效：{total}')
         for bname, w in row.items():
-            if w > 0.0:
-                by_bone[bname].append((vi, w))
-    for bname, pairs in by_bone.items():
+            by_bone[bname][w / total].append(vi)
+    obj.vertex_groups.clear()
+    for bname, weights in by_bone.items():
         vg = obj.vertex_groups.new(name=bname)
-        for vi, w in pairs:
-            vg.add([vi], w, 'REPLACE')
+        for weight, indices in weights.items():
+            vg.add(indices, weight, 'REPLACE')
 
     # 3) Rebuild rig armature bones to match target .uemodel native skeleton (+ surviving custom chains)
     bpy.context.view_layer.objects.active = rig
@@ -572,6 +688,7 @@ def apply_retarget_to_snapshot(obj, rig, plan: dict, face_indices: np.ndarray) -
         for b in dst_bones:
             eb = rig.data.edit_bones.new(b.name)
             q = Quaternion((b.rotation[3], b.rotation[0], b.rotation[1], b.rotation[2]))
+            require(q.magnitude > 1e-7, '目标变体骨骼旋转四元数异常：' + b.name)
             q.normalize()
             local_mat = Matrix.Translation(b.position) @ q.to_matrix().to_4x4()
             if b.parent_index >= 0:
@@ -591,25 +708,26 @@ def apply_retarget_to_snapshot(obj, rig, plan: dict, face_indices: np.ndarray) -
         # Re-attach surviving custom physics chains
         for chain in physics_chains:
             for bname in chain.get('source_bones', chain.get('bones', ())):
-                if bname not in saved_custom_bones:
-                    continue
                 head, tail, roll, parent_name = saved_custom_bones[bname]
                 eb = rig.data.edit_bones.new(bname)
+                require(parent_name in created, '目标变体缺少物理骨挂点：' + parent_name)
+                eb.parent = created[parent_name]
+                eb.use_connect = False
+                eb.use_deform = True
                 eb.head = head
                 eb.tail = tail
                 eb.roll = roll
-                if parent_name in created:
-                    eb.parent = created[parent_name]
                 created[bname] = eb
     finally:
         bpy.ops.object.mode_set(mode='OBJECT')
         bpy.context.view_layer.objects.active = obj
 
     bpy.context.view_layer.update()
-    require(
-        len(rig.data.bones) == int(plan['bone_count']),
-        f"重建目标骨架后骨数不符：实际 {len(rig.data.bones)}，预期 {plan['bone_count']}",
-    )
+    expected_parents = dict(native)
+    expected_parents.update((name, values[3]) for name, values in saved_custom_bones.items())
+    actual_parents = {b.name: b.parent.name if b.parent else '' for b in rig.data.bones}
+    require(len(actual_parents) == int(plan['bone_count']) and actual_parents == expected_parents,
+            '重建目标骨架后骨名、父级或骨数与预检不符')
 
     # 4) Compute per-slot triangle counts on remapped face_indices
     n_slots = len(plan['slots'])
