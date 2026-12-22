@@ -9,7 +9,6 @@ import bpy
 
 from . import bridge
 from .delivery import require, valid_pkg
-from .pipeline.hair_profile import is_hair_name
 from .sidecar import long_package, read_sidecar, sidecar_hash, sidecar_paths, sidecar_stamp
 
 
@@ -36,9 +35,9 @@ def pending(meta):
     if not _has_slots(meta):
         return True
     refs = _profile_refs(meta)
-    # Rendering-only hair has no native post-process, physics or shadow reference.
-    # The export check reads its source profile directly, including old .blends.
-    if is_hair_name(meta['name']) and not any(refs[k] for k in ('physics','shadow','post_process')):
+    # Hair and accessories can share the same rendering-only layout. The
+    # profile reader still checks the actual record before committing changes.
+    if not any(refs[k] for k in ('physics','shadow','post_process')):
         return not all(_known_ref(k, refs[k]) for k in ('skeleton','rendering','screens'))
     return not all(_known_ref(key, value) for key, value in refs.items())
 

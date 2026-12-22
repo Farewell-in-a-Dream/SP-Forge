@@ -1,3 +1,7 @@
+#include "K2Node_CustomEvent.h"
+#include "Animation/AnimInstance.h"
+#include "K2Node_Self.h"
+#include "K2Node_MakeArray.h"
 #include "SPSettings.h"
 #include "Components/Image.h"
 #include "K2Node_LoadAsset.h"
@@ -153,6 +157,32 @@ public:
     UEdGraphPin* At(UEdGraphPin* Items,UEdGraphPin* Index,int X,int Y){
         auto* N=NewObject<UK2Node_GetArrayItem>(Graph);FinishNode(N,X,Y);
         Link(Items,N->GetTargetArrayPin());if(Index)Link(Index,N->GetIndexPin());return N->GetResultPin();
+    }
+    UEdGraphPin* WriteMember(UEdGraphPin* ExecPin,UEdGraphPin* Target,UClass* Owner,FName Name,int X,int Y,const TCHAR* Literal){
+        auto* N=NewObject<UK2Node_VariableSet>(Graph);
+        auto* Prop=FindFProperty<FProperty>(Owner,Name);
+        checkf(Prop,TEXT("Unable to find %s.%s"),*Owner->GetName(),*Name.ToString());
+        N->SetFromProperty(Prop,false,Owner);
+        FinishNode(N,X,Y);
+        Link(ExecPin,N->GetExecPin());
+        Link(Target,N->FindPinChecked(UEdGraphSchema_K2::PN_Self));
+        Default(N,Name,Literal);
+        return N->GetThenPin();
+    }
+    UEdGraphPin* SameSlots(UEdGraphPin* Mesh,const TArray<FString>& Names,int X,int Y){
+        auto* Actual=Call(UPrimitiveComponent::StaticClass(),TEXT("GetMaterialSlotNames"),X,Y,Mesh);
+        auto* Compare=Array(TEXT("Array_Identical"),Actual->GetReturnValuePin(),X+2,Y);
+        auto* Expected=NewObject<UK2Node_MakeArray>(Graph);
+        Expected->NumInputs=Names.Num();FinishNode(Expected,X,Y+1);
+        auto* Output=Expected->FindPinChecked(Expected->GetOutputPinName(),EGPD_Output);
+        Link(Output,Compare->FindPinChecked(TEXT("ArrayB")));
+        int32 Index=0;
+        for(auto* Pin:Expected->Pins)if(Pin->Direction==EGPD_Input){
+            check(Pin->PinType.PinCategory==UEdGraphSchema_K2::PC_Name);
+            Schema->TrySetDefaultValue(*Pin,Names[Index++]);
+        }
+        check(Index==Names.Num());
+        return Compare->GetReturnValuePin();
     }
     UK2Node_DynamicCast* AsMesh(UEdGraphPin* ExecPin,UEdGraphPin* Value,int X,int Y,UClass* Class=USkeletalMeshComponent::StaticClass()){
         auto* N=NewObject<UK2Node_DynamicCast>(Graph);N->TargetType=Class;
@@ -463,6 +493,7 @@ void RefreshOutfits(FPanelGraph& G,UEdGraphPin* In){
     }
 }
 #include "PreviewSync.inl"
+#include "FollowEntry.inl"
 #include "PanelDisk.inl"
 
 void AddTick(FPanelGraph& G)
@@ -663,6 +694,9 @@ void AddTick(FPanelGraph& G)
 
 bool SPBuildDisk(UClass* PanelClass){return Disk::Build(PanelClass);}
 void SPAddMotionLogic(UWidgetBlueprint* BP){SilentMotionWidget(BP);}
+UEdGraphPin* SPFollowTarget(UEdGraph* Graph,UEdGraphPin* Component,UEdGraphPin*& Body){
+    return ResolveFollowTarget(Graph,Component,Body);
+}
 void SPAddPanelLogic(UWidgetBlueprint* BP)
 {
     check(BP && BP->SkeletonGeneratedClass);

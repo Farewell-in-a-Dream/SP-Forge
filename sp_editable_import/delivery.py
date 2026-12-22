@@ -239,7 +239,7 @@ def job_control_groups(plans):
     """Each independent mesh owns its keys. A shared State host counts only once."""
     groups={};owner={};panel=None
     for p in plans:
-        if not p['controls'] or p.get('reuse_host'):continue
+        if not p['controls'] or p.get('reuse_host') or p.get('variant',{}).get('mode')=='RETARGET':continue
         mesh=p['object']
         if panel is None:panel=p['panel_key']
         require(panel==p['panel_key'],'同一角色的部件蓝图需使用相同面板键 '+panel)
@@ -330,6 +330,16 @@ def texture_changes(meta,mode,skipped=None,controls=(),*,notices=None):
             notices.append('完整打包扫描整个角色目录的贴图')
     return diff
 
+def is_body_plan(plan):
+    """Match the actual mesh role, never infer Body from 'not Hair' or selection order."""
+    if 'hair_profile' in plan or 'accessory_profile' in plan:
+        return False
+    package = plan.get('package', '')
+    leaf = package.rsplit('/', 1)[-1]
+    name = plan.get('object', leaf)
+    return bool((not package or leaf == name) and re.search(r'(?:^|_)Body[0-9]*$', name, re.I))
+
+
 def profile(meta, *, candidate=None):
     pkg=meta['package']; layout=meta['layout']; sk=meta.get('skeleton');extra=meta.get('extra_refs',{})
     if not meta.get('source') and meta.get('profile') and layout['character']=='Munin' and re.fullmatch('SK_MuninDefault_C_(State01_)?Body01',meta['name']):
@@ -339,32 +349,36 @@ def profile(meta, *, candidate=None):
     require(meta.get('source') and meta['slot_source'] and meta['slot_basis']!='仅导出段',
             '请在 .uemodel 旁补齐同名 SkeletalMesh 属性 JSON（.json、.props.json 或 .uasset.json），再点导出检查')
     refs=dict(skeleton=sk,phys=meta.get('physics'),shadow=extra.get('shadow'),rendering=extra.get('rendering'),post=meta.get('post_process'))
-    hair=None
-    from .pipeline.hair_profile import is_hair_name,read_hair_profile
-    if is_hair_name(meta['name']):
+    from .pipeline.hair_profile import is_hair_name,read_render_profile
+    hair=is_hair_name(meta['name'])
+    rendering_only=not any(refs[k] for k in ('phys','shadow','post')) and bool(refs['rendering'])
+    if hair or rendering_only:
         from .sidecar import sidecar_paths, read_sidecar
         model=Path(layout['root'])/layout['character_path']
         path=Path(meta['source'])
-        require(path in sidecar_paths(model) and path.resolve().parent==model.parent,'头发属性必须在源网格旁')
+        require(path in sidecar_paths(model) and path.resolve().parent==model.parent,'网格属性必须在源网格旁')
         if candidate is None:
             candidate=read_sidecar(model,0,pkg,include_record=True)
-        require(candidate.get('source') and Path(candidate['source'])==path,'找不到已绑定的头发属性 JSON')
+        require(candidate.get('source') and Path(candidate['source'])==path,'找不到已绑定的网格属性 JSON')
         require(not meta.get('sidecar_sha256') or candidate['sidecar_sha256']==meta['sidecar_sha256'],
-                '头发属性 JSON 在预检时已变化，请重新检查')
+                '网格属性 JSON 在预检时已变化，请重新检查')
         record=candidate['mesh_record']
         props=record.get('Properties',record)
-        if any(k in props for k in ('MaterialSlotDynamicParameters','MaterialSlotRenderOrders','ComponentPreSettings','SamplingInfo','bEnableManualSort')) or not all(refs.values()):
-            hair=read_hair_profile(record,[row['name'] for row in meta['slots']])
-            require(hair and hair['rendering']==refs['rendering'] and hair['screens']==extra.get('screens'),'头发属性与已导入网格不一致')
-            require([row['material'] for row in hair['material_slots']]==[s['material_path'] for s in meta['slots']], '头发的材质路径已变化')
+        require(isinstance(props,dict) and record.get('Name')==model.stem==meta['name'],'网格属性中的对象名或结构不匹配')
+        if rendering_only:
+            render=read_render_profile(record,[row['name'] for row in meta['slots']])
+            require(render and render['rendering']==refs['rendering'] and render['screens']==extra.get('screens'),'渲染属性与已导入网格不一致')
+            require([row['material'] for row in render['material_slots']]==[s['material_path'] for s in meta['slots']], '网格的材质路径已变化')
             require(candidate['skeleton']==sk and candidate.get('package')==pkg and candidate['extra_refs']==extra,
-                    '头发骨架、资源引用或 LOD 属性已变化，请核对导入源')
-            require(not any(k in props or k in record for k in ('PhysicsAsset','Physics','ShadowPhysicsAsset','PostProcessAnimBlueprint','PostProcessAnimationBlueprint','PostProcessAnimInstance'))
-                    and not any(refs[k] for k in ('phys','shadow','post')), '该头发的物理或后处理配置与已验证结构不同')
+                    '骨架、资源引用或 LOD 属性已变化，请核对导入源')
+        elif any(k in props for k in ('MaterialSlotDynamicParameters','MaterialSlotRenderOrders','ComponentPreSettings','SamplingInfo','bEnableManualSort')):
+            raise ValueError('该头发的物理或后处理配置与已验证结构不同')
     for k,p in refs.items():
-        if hair and k in ('phys','shadow','post'):continue
+        if rendering_only and k in ('phys','shadow','post'):
+            refs[k]=''
+            continue
         require(p,'属性 JSON 缺少 '+k+'，不能猜测目标路径');valid_pkg(p)
-    if hair:refs['hair_profile']=hair
+    if rendering_only:refs['hair_profile' if hair else 'accessory_profile']=render
     values=extra.get('screens',[])
     require(1<=len(values)<=12 and all(isinstance(v,(int,float)) and math.isfinite(v) and v>0 for v in values) and all(a>b for a,b in zip(values,values[1:])),'请提供含完整 LODInfo.ScreenSize 的网格属性 JSON')
     return dict(**refs,screens=values)

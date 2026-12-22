@@ -6,7 +6,7 @@ from sp_profile import as_sp_mesh,preflight,versions
 from sp_global import _parse_name_batch
 from sp_packageid import _cityhash64_package as city, _hash_pair, _shift_mix, _K2, _MASK64, package_id
 from inspect_body import blake3
-from hair_profile import COMPONENT_SETTINGS, DYNAMIC_OPERATION, DYNAMIC_PARAMS, DYNAMIC_SLOTS, hair_slots, verify_hair_profile
+from hair_profile import COMPONENT_SETTINGS, DYNAMIC_OPERATION, DYNAMIC_PARAMS, DYNAMIC_SLOTS, render_profile, render_slots, verify_render_profile
 from hair_sampling import NIAGARA_VERSION, SAMPLING_TYPES, build_sampling_regions, encode_sampling
 import json, sys, shutil, zipfile
 
@@ -53,9 +53,9 @@ def make_mesh(a,screens,physics,plan=None):
  if plan and plan.get('physics_chains'):
   from physics_order import append_chains
   e=append_chains(e,p,names,plan,old['first'])
- hair=plan.get('hair_profile') if plan else None
- if hair is not None:
-  check(list(screens)==hair['screens'] and physics==hair['rendering'],'hair LOD or rendering reference differs from source')
+ render=render_profile(plan)
+ if render is not None:
+  check(list(screens)==render['screens'] and physics==render['rendering'],'render LOD or rendering reference differs from source')
  def fid(s):
   if s in names:return names.index(s)
   if s not in new:new.append(s)
@@ -73,17 +73,17 @@ def make_mesh(a,screens,physics,plan=None):
  orders=b'\1'*m
  settings=dict.fromkeys(('bSetCastInsetShadow','bShadowGroupRoot','bNeverCullShadow','bUseHalfVectorFactor'),True)
  manual_sort=True
- absent=set(hair.get('absent',())) if hair else set()
- empty=set(hair.get('empty',())) if hair else set()
+ absent=set(render.get('absent',())) if render else set()
+ empty=set(render.get('empty',())) if render else set()
  dynamic_slots=b''
  sampling_data=None
  lo=old['first'];start,end=lo['start'],lo['end'];lod_bytes=e[start:end]
- if hair is not None:
-  check([s[0] for s in old['slots']]==[s['slot'] for s in plan['slots']],'hair slot order differs from plan')
-  resolved=hair_slots(plan)
+ if render is not None:
+  check([s[0] for s in old['slots']]==[s['slot'] for s in plan['slots']],'render slot order differs from plan')
+  resolved=render_slots(plan)
   orders=bytes(s['render_order'] for s in resolved)
-  settings=hair['component_settings']
-  manual_sort=hair['manual_sort']
+  settings=render['component_settings']
+  manual_sort=render['manual_sort']
   items=[]
   for slot in resolved:
    parameters=[]
@@ -102,10 +102,10 @@ def make_mesh(a,screens,physics,plan=None):
    if flags is not None:
     struct.pack_into('<II',sections,section['visibility_offset']-start,flags['bCastShadow'],flags['bVisibleInRayTracing'])
   lod_bytes=bytes(sections)
-  sampling=hair.get('sampling')
+  sampling=render.get('sampling')
   if sampling is not None:
    check(versions(a).get(NIAGARA_VERSION,(None,))[0]==1,'expected UE 5.4 Niagara skeletal sampling version')
-   regions=build_sampling_regions(sampling,plan['slots'],resolved,sec,old['bones'])
+   regions=build_sampling_regions(sampling,plan['slots'],resolved,lo,old['bones'],e)
    sampling_data=encode_sampling(regions,nl,tag,name)
 
  # Use the edited mesh bounds for all sections and regenerated LODs.
@@ -117,8 +117,8 @@ def make_mesh(a,screens,physics,plan=None):
  for k in z:
   if k=='LODInfo':
    properties+=arr('LODCenterPoints','LODCenterPoint',nl,perlod*nl)
-   properties+=replace(k,make_lod_fields(z[k][-1],names,screens,m,hair['cpu_access'] if hair is not None else None))
-  elif k=='SamplingInfo' and hair is not None and sampling_data is None:
+   properties+=replace(k,make_lod_fields(z[k][-1],names,screens,m,render['cpu_access'] if render is not None else None))
+  elif k=='SamplingInfo' and render is not None and sampling_data is None:
    continue  # No authored sampling information. Discard the cooker’s one-LOD template.
   elif k=='SamplingInfo' and sampling_data is not None:
    check(z[k][3]==list(SAMPLING_TYPES) and z[k][4]==0,'unexpected source SamplingInfo tag')
@@ -152,7 +152,7 @@ def make_mesh(a,screens,physics,plan=None):
  h[1]=len(header);struct.pack_into('<13I',header,0,*h);result=as_sp_mesh(bytes(header)+export+a[-4:])
  d=decode(result);check(d['first']['sha256']==hashlib.sha256(lod_bytes).hexdigest() and d['slots']==old['slots'] and d['n']==nl,'mesh mismatch')
  preflight(result,d)
- if hair is not None:verify_hair_profile(result,plan,decoded=d)
+ if render is not None:verify_render_profile(result,plan,decoded=d)
  return result,paths
 
 def store_rows(a):
@@ -176,6 +176,56 @@ def new_store(a,changes):
    struct.pack_into('<II',data,j*16,len(ids),len(data)-16*j);data+=b''.join(map(q,ids))
  result=a[:4]+u(4)+a[8:20+n*8]+u(len(data))+bytes(data)+bytes(24)
  check(store_rows(result)==rows,'store mismatch');return result
+
+def package_uid(path):
+ """Return the cooked IoStore export chunk id for a package path."""
+ return id64(path).to_bytes(8,'little')+b'\0\0\0\1'
+
+def replace_store_dependencies(raw,updates):
+ """Replace exact package-store imports for cooked packages, preserving all other rows."""
+ rows=store_rows(raw)
+ for package,imports in updates.items():
+  key=id64(package)
+  check(key in rows,'missing package-store row for replacement '+package)
+  check(len(imports)==len(set(imports)),'duplicate replacement import '+package)
+  rows[key]=[id64(path) for path in imports]
+ n=len(rows);data=bytearray(16*n)
+ for j,ids in enumerate(rows.values()):
+  if ids:
+   struct.pack_into('<II',data,j*16,len(ids),len(data)-16*j)
+   data+=b''.join(map(q,ids))
+ result=raw[:4]+u(4)+raw[8:20+n*8]+u(len(data))+bytes(data)+bytes(24)
+ check(store_rows(result)==rows,'replacement package-store rows differ')
+ return result
+
+def inject_replacements(toc,chunks,store_id,replacements,destination):
+ """Patch already-cooked actor chunks and dependency rows into one IoStore.
+
+ ``replacements`` maps package path to ``(serialized_uasset, import_paths)``.
+ Use ``None`` for import_paths only in a readback-only package probe; production
+ replacements must supply the full ordered dependency list.
+ Every target package must already have been cooked into ``chunks`` by the
+ worker. This function does not add assets, locate game files, or write into a
+ game directory. It rebuilds only the output container and verifies readback.
+ """
+ check(store_id in chunks,'missing global package-store chunk')
+ working=dict(chunks);updates={}
+ for package,(payload,imports) in replacements.items():
+  key=package_uid(package)
+  check(key in working,'replacement package was not cooked '+package)
+  check(isinstance(payload,(bytes,bytearray)) and payload,'empty replacement package '+package)
+  working[key]=bytes(payload)
+  if imports is not None:updates[package]=list(imports)
+ if updates:working[store_id]=replace_store_dependencies(working[store_id],updates)
+ destination=Path(destination)
+ put_container(toc,working,destination)
+ parsed,back=read(destination)
+ check(parsed.version==7 and back==working,'IoStore replacement readback differs')
+ rows=store_rows(back[store_id])
+ for package,(_,imports) in replacements.items():
+  check(back[package_uid(package)]==bytes(replacements[package][0]),'actor payload readback differs '+package)
+  if imports is not None:check(rows[id64(package)]==[id64(x) for x in imports],'actor import order readback differs '+package)
+ return parsed,back
 
 def finalize_store(raw):
  """Finalize a rebuilt SP v4 header before calculating TOC lengths and hashes."""

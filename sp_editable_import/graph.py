@@ -440,7 +440,16 @@ def compile_slots(obj,meta):
             continue
         slot_index=len(slots)
         part_slots[node]=[slot_index]
-        slots.append(dict(slot='SP_P'+uid[:14]+'X',title=m.name,material=target['path'],source_index=i,placeholder=False,tris=count,uid=uid))
+        added=dict(slot='SP_P'+uid[:14]+'X',title=m.name,material=target['path'],source_index=i,placeholder=False,tris=count,uid=uid)
+        # Preserve the exact source independently of the current Blender slot order.
+        # A controlled slot still belongs to its switch. It must not also be mirrored.
+        origin=base.get(_slot_origin(m))
+        choices=original_by_mi.get(target['path'],{})
+        if origin is not None:
+            added['visibility_source_index']=origin['index']
+        elif len(choices)==1:
+            added['visibility_source_index']=base[next(iter(choices))]['index']
+        slots.append(added)
     for i,s in enumerate(slots):s['import_name']=f'SPF_{i:03d}X'
     controls=branches.controls(part_slots,shortcut)
     for path in original_by_mi:

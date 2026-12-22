@@ -26,7 +26,10 @@
             Probe.Hidden=FindFProperty<FBoolProperty>(PanelClass,C.Hidden);
             SP_REQUIRE(Probe.Hidden,"switch keeps a boolean state");
         }
-        for(int32 Slot:C.Slots)ManagedSlots[C.Route].Add(Slot);
+        for(int32 BIdx:C.Members){
+            const auto& B=Config.Bindings[BIdx];
+            for(int32 Slot:B.Slots)ManagedSlots[B.Route].Add(Slot);
+        }
     }
     // Each choice describes its entire subtree. Derive gates from the plan,
     // independently of the Blueprint that handles and applies input.
@@ -95,8 +98,11 @@
     auto WantsShown=[&](int32 Route,int32 Slot){
         for(const auto& Probe:Switches){
             const auto& C=*Probe.Spec;
-            if(C.Route!=Route || !C.Slots.Contains(Slot))continue;
-            if(C.Outfit()?!C.Choices[Probe.Expected].Contains(Slot):Probe.Expected!=0)return false;
+            for(int32 BIdx:C.Members){
+                const auto& B=Config.Bindings[BIdx];
+                if(B.Route!=Route || !B.Slots.Contains(Slot))continue;
+                if(B.Outfit()?!B.Choices[Probe.Expected].Contains(Slot):Probe.Expected!=0)return false;
+            }
         }
         return true;
     };

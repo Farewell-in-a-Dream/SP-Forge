@@ -1,4 +1,5 @@
 #include "SPCheckCommandlet.h"
+#include "TimerManager.h"
 #include "SPSettings.h"
 #include "Engine/Texture2D.h"
 #include "GameFramework/SaveGame.h"
@@ -212,16 +213,78 @@ int CheckDynamics(FSPSettings& Config,bool RequireMotion){
     World->DestroyWorld(false);
     return Result;
 }
+int CheckVisibilitySync(FSPSettings& Config,bool TestFive){
+    FEditorScriptExecutionGuard AllowScripts;
+    const FString Path=Config.Mesh+TEXT(".")+FPackageName::GetShortName(Config.Mesh);
+    auto* Mesh=LoadObject<USkeletalMesh>(nullptr,*Path);
+    SP_REQUIRE(Mesh && Mesh->GetSkeleton() && Config.Local>=0,"visibility mesh, skeleton and local route load");
+    if(TestFive){
+        SP_REQUIRE(USkeletalMeshEditorSubsystem::RegenerateLOD(Mesh,Config.LODs,false,false),"transient test LODs");
+        FAssetCompilingManager::Get().FinishAllCompilation();
+    }
+    const FSPRoute& Route=Config.Routes[Config.Local];
+    SP_REQUIRE(!Route.VisibilityFollowers.IsEmpty(),"visibility follower plan exists");
+    auto* Host=Cast<UAnimBlueprintGeneratedClass>(Mesh->GetPostProcessAnimBlueprint().Get());
+    SP_REQUIRE(Host && Host->IsFunctionImplementedInScript(TEXT("BlueprintUpdateAnimation")),"visibility host implements update event");
+    SP_REQUIRE(Host->GetLinkedAnimGraphNodeProperties().Num()==(Config.Post.IsEmpty()?0:1),"visibility host retains native post graph");
+    UWorld::InitializationValues Init;
+    Init.AllowAudioPlayback(false).CreatePhysicsScene(true).CreateNavigation(false).CreateAISystem(false)
+        .RequiresHitProxies(false).ShouldSimulatePhysics(false).SetTransactional(false);
+    UWorld* World=UWorld::CreateWorld(EWorldType::Game,false,NAME_None,nullptr,true,ERHIFeatureLevel::Num,&Init);
+    SP_REQUIRE(World,"visibility probe world");
+    FWorldContext& Context=GEngine->CreateNewWorldContext(EWorldType::Game);Context.SetCurrentWorld(World);
+    AActor* Owner=World->SpawnActor<AActor>();
+    auto* Target=NewObject<USkeletalMeshComponent>(Owner);Owner->SetRootComponent(Target);
+    Target->SetAnimationMode(EAnimationMode::AnimationSingleNode);Target->SetSkeletalMeshAsset(Mesh);Target->RegisterComponent();
+    const int32 Result=[&]()->int32{
+        auto* Anim=Target->GetPostProcessInstance();
+        SP_REQUIRE(Anim && Anim->GetClass()==Host,"visibility post process instantiated");
+        SP_REQUIRE(!TestFive || Target->GetNumLODs()>=Config.LODs,"TestFive produced all requested LODs");
+        auto Update=[&](){Anim->BlueprintUpdateAnimation(1.f/60.f);};
+        const int32 Lods=TestFive?Target->GetNumLODs():FMath::Min(Target->GetNumLODs(),Route.LODs);
+        SP_REQUIRE(Lods>0,"visibility test LOD0 exists");
+        for(const auto& Pair:Route.VisibilityFollowers)SP_REQUIRE(Pair.Key>=0 && Pair.Key<Mesh->GetNumMaterials() && Pair.Value>=0 && Pair.Value<Mesh->GetNumMaterials(),"visibility target and source slots exist");
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD){
+            const bool Expected=(LOD%2)==0;
+            Target->ShowMaterialSection(Pair.Value,Pair.Value,Expected,LOD);
+            Target->ShowMaterialSection(Pair.Key,Pair.Key,!Expected,LOD);
+        }
+        Update();
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD)SP_REQUIRE(Target->IsMaterialSectionShown(Pair.Key,LOD)==((LOD%2)==0),"each native LOD visibility drives its matching follower section");
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD){
+            Target->ShowMaterialSection(Pair.Value,Pair.Value,false,LOD);
+            Target->ShowMaterialSection(Pair.Key,Pair.Key,true,LOD);
+        }
+        Update();
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD)SP_REQUIRE(!Target->IsMaterialSectionShown(Pair.Key,LOD),"native hidden state hides follower section");
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD)Target->ShowMaterialSection(Pair.Value,Pair.Value,true,LOD);
+        Update();
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD)SP_REQUIRE(Target->IsMaterialSectionShown(Pair.Key,LOD),"native visible state restores follower section");
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD)Target->ShowMaterialSection(Pair.Key,Pair.Key,false,LOD);
+        Update();
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD)SP_REQUIRE(Target->IsMaterialSectionShown(Pair.Key,LOD),"post-process repairs asynchronous section reset without input");
+        for(int32 Repeat=0;Repeat<4;++Repeat)Update();
+        for(const auto& Pair:Route.VisibilityFollowers)for(int32 LOD=0;LOD<Lods;++LOD)SP_REQUIRE(Target->IsMaterialSectionShown(Pair.Key,LOD),"repeated update is idempotent");
+        SP_REQUIRE(Host->GetDefaultObject()!=nullptr,"host default object exists; null component path is guarded before slot reads");
+        UE_LOG(LogTemp,Display,TEXT("SP_VERIFY visibility-sync pairs=%d lods=%d no-input=1"),Route.VisibilityFollowers.Num(),Lods);
+        return 0;
+    }();
+    Target->UnregisterComponent();
+    GEngine->DestroyWorldContext(World);World->DestroyWorld(false);return Result;
+}
 }
 
 int32 USPCheckCommandlet::Main(const FString& Params)
 {
     auto& Config=SPSettings(); if(!Config.Load())return 4;
-    const bool Silent=Config.Controls.IsEmpty() && !Config.Dynamics.IsEmpty();
+    const bool HasVisibility=Config.Routes.IsValidIndex(Config.Local) && !Config.Routes[Config.Local].VisibilityFollowers.IsEmpty();
+    const bool TeamProbe=HasVisibility && FParse::Param(*Params,TEXT("TeamPreview"));
+    if(FParse::Param(*Params,TEXT("VisibilitySync")))return HasVisibility?CheckVisibilitySync(Config,FParse::Param(*Params,TEXT("TestFive"))):5;
+    const bool Silent=!Config.HasControls() && (Config.HasDynamics() || HasVisibility);
     if(FParse::Param(*Params,TEXT("CheckPhysics"))){
         const int32 Result=CheckDynamics(Config,FParse::Param(*Params,TEXT("ProbeMotion")));
         if(Result || !Silent)return Result;
-    }else if(Config.Controls.IsEmpty())return 3;
+    }else if(!TeamProbe && !Config.HasControls())return 3;
     USkeletalMesh* Mesh=LoadObject<USkeletalMesh>(nullptr,*(Config.Mesh+TEXT(".")+FPackageName::GetShortName(Config.Mesh)));
     const FString PanelPath=Config.Widget+(Silent?TEXT(".WBP_SPMotion_C"):TEXT(".WBP_Cloak_C"));
     SP_REQUIRE(Mesh,"skeletal mesh loads independently");
@@ -281,13 +344,16 @@ int32 USPCheckCommandlet::Main(const FString& Params)
     Viewport->SetViewportOverlayWidget(nullptr,Overlay);
     Target->SetAnimationMode(EAnimationMode::AnimationSingleNode);
     Owner->SetRootComponent(Target);
+    if(FParse::Param(*Params,TEXT("FollowTest"))){
+#include "CheckFollow.inl"
+    }
     Target->RegisterComponent();Target->SetLastRenderTime(W->GetTimeSeconds());
     Owner->SetActorHiddenInGame(false);Target->SetVisibility(true);Target->SetHiddenInGame(false);
     auto* Anim=Target->GetPostProcessInstance();
     SP_REQUIRE(Anim && Anim->GetClass()==Host,"registered mesh instantiated post process");
     auto* ViewProp=FindFProperty<FObjectPropertyBase>(Host,TEXT("SPView"));
-    SP_REQUIRE(ViewProp,"host has panel field");
-    auto View=[&](){return Cast<UUserWidget>(ViewProp->GetObjectPropertyValue_InContainer(Anim));};
+    SP_REQUIRE(ViewProp || TeamProbe,"host has valid test interface");
+    auto View=[&]()->UUserWidget*{return ViewProp?Cast<UUserWidget>(ViewProp->GetObjectPropertyValue_InContainer(Anim)):nullptr;};
     auto Update=[&](){Target->TickAnimation(1.f/60.f,false);Target->RefreshBoneTransforms();};
     // An isolated commandlet has no frame pump. Drive streaming and latent
     // completion here, never in the generated runtime Blueprints.
@@ -323,6 +389,7 @@ int32 USPCheckCommandlet::Main(const FString& Params)
     };
     // Drive the generated widget's Tick, with both real time and delta time advancing.
     // No input or animation code on the disabled preview may wake its post process.
+#include "CheckTeamPreview.inl"
     auto CheckPreviewMotion=[&](UUserWidget* Widget,UBorder* Panel)->int32{
         auto* Sim=SpawnPreview(W->SpawnActor<APawn>(),Mesh,false);
         auto* Frozen=SpawnPreview(W->SpawnActor<APawn>(),Mesh,false);
@@ -337,6 +404,7 @@ int32 USPCheckCommandlet::Main(const FString& Params)
             M->VisibilityBasedAnimTickOption=EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
             M->SetComponentTickEnabled(M!=NoTick);
         }
+        Sim->VisibilityBasedAnimTickOption=EVisibilityBasedAnimTickOption::AlwaysTickPose;
         Frozen->bPauseAnims=true;
         NoUpdate->bNoSkeletonUpdate=true;
         for(auto* M:{Frozen,Follower,NoTick,NoUpdate})M->SetDisablePostProcessBlueprint(true);
@@ -348,7 +416,8 @@ int32 USPCheckCommandlet::Main(const FString& Params)
             Widget->Tick(FGeometry(),Dt);
         };
         auto Protected=[&](){
-            return Frozen->bPauseAnims && Frozen->GetDisablePostProcessBlueprint() &&
+            return Sim->VisibilityBasedAnimTickOption==EVisibilityBasedAnimTickOption::AlwaysTickPose &&
+                Frozen->bPauseAnims && Frozen->GetDisablePostProcessBlueprint() &&
                 Follower->GetDisablePostProcessBlueprint() && NoUpdate->bNoSkeletonUpdate &&
                 NoUpdate->GetDisablePostProcessBlueprint() && NoTick->GetDisablePostProcessBlueprint() &&
                 !NoTick->IsComponentTickEnabled();
@@ -418,7 +487,7 @@ int32 USPCheckCommandlet::Main(const FString& Params)
                 "silent widget has an empty input-transparent canvas and cannot take keyboard focus");
             SP_REQUIRE(!PC->bShowMouseCursor && !PC->IsMoveInputIgnored() && !PC->IsLookInputIgnored(),
                 "motion bootstrap leaves gameplay input alone");
-            if(CheckPreviewMotion(Widget,nullptr))return 1;
+            if(Config.HasDynamics() && CheckPreviewMotion(Widget,nullptr))return 1;
             for(bool Down:{true,false}){
                 SimInput->SetTestKey(EKeys::F8,Down);
                 Update();Widget->Tick(FGeometry(),1.f/60.f);
@@ -723,8 +792,11 @@ int32 USPCheckCommandlet::Main(const FString& Params)
             auto* Button=CastChecked<UButton>(UI->GetWidgetFromName(Foreign.Button));
             auto* Intent=FindFProperty<FBoolProperty>(PanelClass,Foreign.Hidden);SP_REQUIRE(Intent,"other part visibility intent");
             const bool Was=Intent->GetPropertyValue_InContainer(UI);const bool LocalVisible=Target->IsMaterialSectionShown(Part,0);
+            const bool SharedRoute=Config.Routes[Config.Local].HasSharedControls();
             Button->OnClicked.Broadcast();Step(false,false);
-            SP_REQUIRE(Sibling->IsMaterialSectionShown(Foreign.Slots[0],0)==Was && Target->IsMaterialSectionShown(Part,0)==LocalVisible,"other part button isolated from current mesh");
+            SP_REQUIRE(Sibling->IsMaterialSectionShown(Foreign.Slots[0],0)==Was &&
+                Target->IsMaterialSectionShown(Part,0)==(SharedRoute?Was:LocalVisible),
+                "other part button matches route ownership");
             Button->OnClicked.Broadcast();Step(false,false);
             SP_REQUIRE(Sibling->IsMaterialSectionShown(Foreign.Slots[0],0)!=Was,"restored other part independently");
         }

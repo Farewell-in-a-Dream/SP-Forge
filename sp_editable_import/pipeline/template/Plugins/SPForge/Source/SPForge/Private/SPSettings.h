@@ -41,12 +41,18 @@ struct FSPControl {
 inline FName SPMask(int Slot){return FName(*FString::Printf(TEXT("bSPSectionHidden_%d"),Slot));}
 inline FName SPPeer(int Route){return FName(*FString::Printf(TEXT("SPIncomingMesh_%d"),Route));}
 struct FSPRoute {
-    FString HostClass;
+    FString HostClass, SharedControlsFrom;
+    int32 SharedControlsRoute=INDEX_NONE;
+    bool HasSharedControls() const {return !SharedControlsFrom.IsEmpty() || SharedControlsRoute!=INDEX_NONE;}
     TArray<FString> Peers,SlotNames,Materials;
     TArray<TPair<int32,int32>> Mirrors;
+    // Extra sections which mirror the native visibility of another section.
+    // Key is target material slot; Value is source native material slot.
+    TMap<int32,int32> VisibilityFollowers;
     // A slot is hidden if any test fails. INDEX_NONE is a plain boolean toggle.
     TMap<int32,TArray<TPair<FName,int32>>> Visibility;
-    int32 LODs=0,Original=0,First=INDEX_NONE;
+    FString ReferenceSlotName;
+    int32 LODs=0,Original=0,Native=0,ReferenceSlotIndex=INDEX_NONE,First=INDEX_NONE;
 };
 struct FSPCollider {
     FName Driver;
@@ -67,6 +73,8 @@ struct FSPChain {
 };
 
 struct FSPSettings {
+    TArray<FString> Followers;
+    bool bFollowEntry=false;
     TArray<FSPChain> Dynamics;
     TArray<FSPRoute> Routes;
     int32 Local=INDEX_NONE;
@@ -86,6 +94,11 @@ struct FSPSettings {
     TArray<FSPControl> Controls, Bindings;
     TArray<TPair<int32,int32>> Mirrors;
     int32 LODs=0;
+    bool HasControls() const {return !Controls.IsEmpty();}
+    bool HasDynamics() const {return !Dynamics.IsEmpty();}
+    bool HasVisibilityFollowers() const {
+        return Routes.ContainsByPredicate([](const FSPRoute& R){return !R.VisibilityFollowers.IsEmpty();});
+    }
     bool HasOutfits() const {return Controls.ContainsByPredicate([](const auto& C){return C.Outfit();});}
     bool HasColors() const {return Controls.ContainsByPredicate([](const auto& C){return C.Palette();});}
     FString Options() const {return FPackageName::GetLongPackagePath(Widget)+TEXT("/BP_SPOptions");}
@@ -110,6 +123,14 @@ struct FSPSettings {
         }
         ReuseHost=false;Doc->TryGetBoolField(TEXT("reuse_host"),ReuseHost);
         ReuseWidget=false;Doc->TryGetBoolField(TEXT("reuse_widget"),ReuseWidget);
+        Followers.Reset();Doc->TryGetStringArrayField(TEXT("follow_packages"),Followers);
+        bFollowEntry=false;Doc->TryGetBoolField(TEXT("follow_entry"),bFollowEntry);
+        if(bFollowEntry && Followers.IsEmpty()){
+            Followers.Add(Doc->GetStringField(TEXT("namespace"))+TEXT("/ABP_SPFollowEntry"));
+        }
+        for(const FString& Path:Followers){
+            if(!Path.StartsWith(TEXT("/Game/"))||!FPackageName::IsValidLongPackageName(Path))return false;
+        }
         Dynamics.Reset();
         const TArray<TSharedPtr<FJsonValue>>* Chains=nullptr;
         if(Doc->TryGetArrayField(TEXT("physics_chains"),Chains)){
@@ -159,8 +180,8 @@ struct FSPSettings {
             }
         }
         Routes.Reset();Local=INDEX_NONE;
-        if(Doc->GetArrayField(TEXT("controls")).IsEmpty()){
-            Widget=FPackageName::GetLongPackagePath(Host)+TEXT("/WBP_SPMotion");
+        if(!Doc->HasField(TEXT("routes")) && !Doc->HasField(TEXT("slots")) && Doc->GetArrayField(TEXT("controls")).IsEmpty()){
+            Widget=Base+TEXT("/WBP_SPMotion");
             return !Dynamics.IsEmpty() && Host.StartsWith(TEXT("/Game/SPForge/"));
         }
         TArray<TSharedPtr<FJsonObject>> Specs;
@@ -171,10 +192,7 @@ struct FSPSettings {
             FSPRoute R;
             if(Spec==Doc){
                 Spec->TryGetStringArrayField(TEXT("peer_meshes"),R.Peers);
-                FString Space;
-            if(!Spec->TryGetStringField(TEXT("namespace"),Space)||!Space.StartsWith(TEXT("/Game/SPForge/")))return false;
-            R.HostClass=Space+TEXT("/ABP_CloakHost.ABP_CloakHost_C");
-            if(R.Peers.IsEmpty())R.Peers.Add(Mesh);
+                if(R.Peers.IsEmpty())R.Peers.Add(Mesh);
                 R.LODs=Spec->GetArrayField(TEXT("screens")).Num();
             }else{
                 if(!Spec->TryGetStringArrayField(TEXT("peers"),R.Peers))return false;
@@ -183,21 +201,66 @@ struct FSPSettings {
             FString Space;
             if(!Spec->TryGetStringField(TEXT("namespace"),Space)||!Space.StartsWith(TEXT("/Game/SPForge/")))return false;
             R.HostClass=Space+TEXT("/ABP_CloakHost.ABP_CloakHost_C");
+            if(Spec->HasField(TEXT("shared_controls_from"))){
+                const TSharedPtr<FJsonValue> SharedVal=Spec->TryGetField(TEXT("shared_controls_from"));
+                if(SharedVal.IsValid() && SharedVal->Type==EJson::String){
+                    R.SharedControlsFrom=SharedVal->AsString();
+                }else if(SharedVal.IsValid() && SharedVal->Type==EJson::Number){
+                    const double Num=SharedVal->AsNumber();
+                    if(!FMath::IsFinite(Num)||Num<0.||Num>MAX_int32||FMath::FloorToDouble(Num)!=Num)return false;
+                    R.SharedControlsRoute=static_cast<int32>(Num);
+                }else if(SharedVal.IsValid() && SharedVal->Type!=EJson::Null){
+                    return false;
+                }
+            }
             bool Passive=false;
             if(Spec->TryGetBoolField(TEXT("passive_palette"),Passive) && Passive)R.HostClass.Reset();
             if(R.Peers.IsEmpty()||R.Peers.Num()>16||R.LODs<1||R.LODs>12)return false;
             if(R.Peers.Contains(Mesh)){if(Local!=INDEX_NONE)return false;Local=Routes.Num();}
             R.Original=Spec->GetIntegerField(TEXT("original_slots"));
+            R.Native=Spec->HasField(TEXT("native_slots"))?Spec->GetIntegerField(TEXT("native_slots")):
+                (Doc->HasField(TEXT("native_slots"))?Doc->GetIntegerField(TEXT("native_slots")):R.Original);
+            if(R.Native<1 || R.Native>R.Original)return false;
             for(const auto& Slot:Spec->GetArrayField(TEXT("slots"))){
-                R.SlotNames.Add(Slot->AsObject()->GetStringField(TEXT("slot")));
-                R.Materials.Add(Slot->AsObject()->GetStringField(TEXT("material")));
+                const auto& SlotData=Slot->AsObject();
+                const int32 Index=R.SlotNames.Num();
+                R.SlotNames.Add(SlotData->GetStringField(TEXT("slot")));
+                R.Materials.Add(SlotData->GetStringField(TEXT("material")));
+                bool bPlaceholder=false;SlotData->TryGetBoolField(TEXT("placeholder"),bPlaceholder);
+                if(Index<R.Native && !bPlaceholder && R.ReferenceSlotIndex==INDEX_NONE){
+                    R.ReferenceSlotIndex=Index;R.ReferenceSlotName=R.SlotNames[Index];
+                }
             }
             if(R.Original<1 || R.Original>R.SlotNames.Num())return false;
+            if(R.ReferenceSlotIndex==INDEX_NONE){R.ReferenceSlotIndex=0;R.ReferenceSlotName=R.SlotNames[0];}
+            const TArray<TSharedPtr<FJsonValue>>* SyncList=nullptr;
+            if(Spec->HasField(TEXT("visibility_sync"))){
+                if(!Spec->TryGetArrayField(TEXT("visibility_sync"),SyncList))return false;
+                for(const auto& Item:*SyncList){
+                    if(!Item.IsValid()||Item->Type!=EJson::Object)return false;
+                    const auto& Entry=Item->AsObject();
+                    double TargetVal=-1.,SourceVal=-1.;
+                    if(!Entry->TryGetNumberField(TEXT("slot"),TargetVal)||
+                       !Entry->TryGetNumberField(TEXT("source"),SourceVal)||
+                       !FMath::IsFinite(TargetVal)||!FMath::IsFinite(SourceVal)||
+                       FMath::FloorToDouble(TargetVal)!=TargetVal||FMath::FloorToDouble(SourceVal)!=SourceVal)return false;
+                    const int32 TargetIdx=static_cast<int32>(TargetVal);
+                    const int32 SourceIdx=static_cast<int32>(SourceVal);
+                    if(TargetIdx<R.Native||TargetIdx>=R.SlotNames.Num()||SourceIdx<0||SourceIdx>=R.Native||
+                       TargetIdx==SourceIdx||R.VisibilityFollowers.Contains(TargetIdx))return false;
+                    R.VisibilityFollowers.Add(TargetIdx,SourceIdx);
+                }
+            }
             for(int32 I=R.Original;I<R.SlotNames.Num();++I){
+                if(R.VisibilityFollowers.Contains(I))continue;
                 int32 Src=R.Materials.Find(R.Materials[I]);if(Src<0||Src>=R.Original)return false;
                 R.Mirrors.Emplace(I,Src);
             }
             Routes.Add(MoveTemp(R));
+        }
+        for(int32 J=0;J<Routes.Num();++J){
+            if(Routes[J].SharedControlsRoute!=INDEX_NONE &&
+               (!Routes.IsValidIndex(Routes[J].SharedControlsRoute) || Routes[J].SharedControlsRoute==J))return false;
         }
         if(Local==INDEX_NONE)return false;
         if(Routes[Local].HostClass.IsEmpty())return false;
@@ -249,7 +312,14 @@ struct FSPSettings {
             }else if(!Color&&!Kind.IsEmpty()&&Kind!=TEXT("toggle"))return false;
             if(C.Key.IsEmpty() || C.Key==PanelKey)return false;
             const int32 Existing=Controls.IndexOfByPredicate([&](const auto& Other){return C.Key==Other.Key;});
-            if(Existing!=INDEX_NONE && (!Color || Controls[Existing].Route!=J || !Controls[Existing].Palette() ||
+            const bool bMatchesSharedSource=Existing!=INDEX_NONE && (
+                (!R.SharedControlsFrom.IsEmpty() && Routes[Controls[Existing].Route].Peers.Contains(R.SharedControlsFrom)) ||
+                (R.SharedControlsRoute!=INDEX_NONE && Controls[Existing].Route==R.SharedControlsRoute));
+            const bool bSharedMirror=bMatchesSharedSource
+                && (Controls[Existing].Palette()==Color)
+                && (Controls[Existing].Outfit()==C.Outfit())
+                && (Controls[Existing].Count()==C.Count());
+            if(Existing!=INDEX_NONE && !bSharedMirror && (!Color || Controls[Existing].Route!=J || !Controls[Existing].Palette() ||
                     Controls[Existing].Images.Num()!=C.Images.Num()))return false;
             if(R.First==INDEX_NONE)R.First=Bindings.Num();
             C.FirstSlot=R.SlotNames[C.Slots[0]];
@@ -265,11 +335,19 @@ struct FSPSettings {
                 C.Identity=(J>0?R.Peers[0]+TEXT("|"):FString())+Row->GetStringField(TEXT("material"))+TEXT("|")+FString::Join(C.Images,TEXT("|"))+(C.SplitBase()?TEXT("|")+C.BackImage:FString());
             }else if(C.Outfit()){
                 C.Hidden=FName(*(TEXT("SPOutfit_")+Id));C.Caption=FName(*(TEXT("Title_")+Id));
-                const FString Identity=R.Peers[0]+TEXT("|")+C.Key+TEXT("|")+C.Title+TEXT("|")+FString::Join(C.ChoiceNames,TEXT("|"));
-                C.SaveField=FName(*FString::Printf(TEXT("Outfit_%08X"),FCrc::StrCrc32(*Identity)));
+                if(bSharedMirror){
+                    C.SaveField=Controls[Existing].SaveField;
+                }else{
+                    const FString Identity=R.Peers[0]+TEXT("|")+C.Key+TEXT("|")+C.Title+TEXT("|")+FString::Join(C.ChoiceNames,TEXT("|"));
+                    C.SaveField=FName(*FString::Printf(TEXT("Outfit_%08X"),FCrc::StrCrc32(*Identity)));
+                }
             }else{
-                int Duplicate=0;for(const auto& Other:Controls)if(Other.Title==C.Title)++Duplicate;
-                C.SaveField=FName(*FString::Printf(TEXT("Toggle_%08X_%d"),FCrc::StrCrc32(*C.Title),Duplicate));
+                if(bSharedMirror){
+                    C.SaveField=Controls[Existing].SaveField;
+                }else{
+                    int Duplicate=0;for(const auto& Other:Controls)if(Other.Title==C.Title)++Duplicate;
+                    C.SaveField=FName(*FString::Printf(TEXT("Toggle_%08X_%d"),FCrc::StrCrc32(*C.Title),Duplicate));
+                }
             }
             const int32 Group=Existing==INDEX_NONE?Controls.Add(C):Existing;
             Controls[Group].Members.Add(Bindings.Add(MoveTemp(C)));
@@ -278,7 +356,8 @@ struct FSPSettings {
         // changing a group's membership starts that group on its originals.
         for(auto& C:Controls)if(C.Palette()){
             TArray<FString> Parts;
-            for(int32 I:C.Members)Parts.Add(Bindings[I].Identity);
+            for(int32 I:C.Members)if(!Routes[Bindings[I].Route].HasSharedControls())Parts.Add(Bindings[I].Identity);
+            if(Parts.IsEmpty())for(int32 I:C.Members)Parts.Add(Bindings[I].Identity);
             Parts.Sort();
             const FString Identity=FString::Join(Parts,TEXT("||"));
             C.SaveField=FName(*FString::Printf(TEXT("Palette_%08X"),FCrc::StrCrc32(*Identity)));
@@ -308,9 +387,28 @@ struct FSPSettings {
                 if(!C.Outfit() && Tests.ContainsByPredicate([](const auto& Item){return Item.Value==INDEX_NONE;}))return false;
                 Tests.Emplace(C.Hidden,Option);
             }
+            for(int32 BIdx:C.Members){
+                const auto& B=Bindings[BIdx];
+                if(B.Route==C.Route)continue;
+                auto& BR=Routes[B.Route];
+                for(int Slot:B.Slots){
+                    auto& Tests=BR.Visibility.FindOrAdd(Slot);
+                    const int32 Option=B.Choices.IndexOfByPredicate([&](const auto& Group){return Group.Contains(Slot);});
+                    if(!B.Outfit() && Tests.ContainsByPredicate([](const auto& Item){return Item.Value==INDEX_NONE;}))return false;
+                    Tests.Emplace(C.Hidden,Option);
+                }
+            }
         }
-        for(const auto& R:Routes)if(R.First==INDEX_NONE || R.Visibility.Num()!=R.Mirrors.Num())return false;
-        return LODs>=1&&LODs<=12&&!Controls.IsEmpty()&&Host.StartsWith(TEXT("/Game/SPForge/"));
+        for(const auto& R:Routes){
+            if(HasControls() && R.First==INDEX_NONE)return false;
+            for(const auto& Pair:R.Mirrors)if(!R.Visibility.Contains(Pair.Key))return false;
+            for(const auto& Pair:R.VisibilityFollowers)if(R.Visibility.Contains(Pair.Key))return false;
+            if(R.Visibility.Num()!=R.Mirrors.Num())return false;
+        }
+        if(!HasControls() && (HasVisibilityFollowers() || HasDynamics())){
+            Widget=Base+TEXT("/WBP_SPMotion");
+        }
+        return LODs>=1 && LODs<=12 && (HasControls() || HasVisibilityFollowers() || HasDynamics()) && Host.StartsWith(TEXT("/Game/SPForge/"));
     }
 };
 inline FSPSettings& SPSettings(){static FSPSettings S;return S;}

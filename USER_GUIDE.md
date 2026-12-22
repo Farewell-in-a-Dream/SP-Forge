@@ -1,6 +1,6 @@
-# SP Forge 1.4.15 user guide for Windows
+# SP Forge 1.5.0 user guide for Windows
 
-**Game compatibility** — Direct loading from `~mods` failed in a reported test on game version 1.0.0.31. SP Forge builds and checks packages offline. It does not provide a game loader. Repeated team preview switching was confirmed in game with a panel. Both preview modes passed UE editor tests. The physics-only mode still needs separate in-game confirmation.
+**Game compatibility** — Direct loading from `~mods` failed in a reported test on game version 1.0.0.31. SP Forge builds and checks packages offline. It does not provide a game loader. The new scene compatibility behavior has been checked in the editor. In-game behavior needs separate verification.
 
 SP Forge lets you edit a Silver Palace character in Blender and start a local Unreal Engine build from the same sidebar. The interface is in Simplified Chinese. The control names below are English descriptions. Use the icons, colors and menu positions to find them.
 
@@ -11,7 +11,7 @@ SP Forge lets you edit a Silver Palace character in Blender and start a local Un
 ### For editing
 
 1. Use **Windows x64** and **Blender 5.0**. Testing used Blender 5.0.1.
-2. Download [`sp_editable_import-1.4.15.zip`](https://github.com/Hajimicat-1/SP-Forge/releases/download/v1.4.15/sp_editable_import-1.4.15.zip) from the release assets. Leave it zipped. Restart Blender after updating an existing installation.
+2. Download [`sp_editable_import-1.5.0.zip`](https://github.com/Hajimicat-1/SP-Forge/releases/download/v1.5.0/sp_editable_import-1.5.0.zip) from the release assets. Leave it zipped. Restart Blender after updating an existing installation.
 3. In Blender, open **Edit → Preferences → Get Extensions**. Open the menu at the upper right, choose **Install from Disk**, and select the ZIP. Enable **SP Forge - Silver Palace** if needed.
 4. Move the pointer over the 3D Viewport and press **N**. Open the sidebar tab beginning with **SP**. The top panel heading includes **SP Forge**.
 
@@ -28,7 +28,7 @@ Install these components before the first build. You only need one SP Forge down
 | Visual Studio C++ Build Tools | Install the Desktop development with C++ workload, MSVC v143 x64/x86 tools and a Windows 10 or 11 SDK. The full Visual Studio IDE is optional. |
 
 
-Expand the **lower settings panel** in the SP sidebar. The optional [panel background](#hotkeys-and-colors) comes first. The six build settings follow in this order.
+Expand the **lower settings panel** in the SP sidebar. The optional [panel background](#hotkeys-and-colors) comes first. The build settings follow in this order.
 
 | Position | Setting | Suggested value |
 | --- | --- | --- |
@@ -36,8 +36,11 @@ Expand the **lower settings panel** in the SP sidebar. The optional [panel backg
 | 2 | Output directory | A writable folder outside the source tree and any game `Paks` folder. |
 | 3 | UE 5.4 | Select the installation root containing `Engine`, for example `D:\Epic Games\UE_5.4`. |
 | 4 | Python | Select the standalone interpreter, for example `C:\Python314\python.exe`. |
-| 5 | Keep FBX | Leave off unless you need the intermediate export for diagnosis. |
-| 6 | Test panel in UE | Leave on to exercise generated controls and check saved settings. |
+| 5 | Search across folders | Off by default. Look for the same body under other character subfolders and matching Boss folders. |
+| 6 | Extra variant meshes | Optional semicolon- or newline-separated `.uemodel` paths for cross-directory or reduced-skeleton variants (automatic ancestor-bone weight folding and shared panel controls). |
+| 7 | Plot actor directory | Optional local folder containing extracted plot `PDA_*` `.uasset` files; leave blank to read automatically from local game containers when configured. |
+| 8 | Keep FBX | Leave off unless you need the intermediate export for diagnosis. |
+| 9 | Test panel in UE | Leave on to exercise generated controls and check saved settings. |
 
 These settings belong to the Blender scene. Save the `.blend` to keep them. On a different machine, check the UE and Python paths again. Allow time for the first build to compile the editor modules. You can leave the Unreal Editor closed.
 
@@ -202,6 +205,12 @@ Fitting includes the body and its separated pieces, including hidden pieces. The
 
 Expansion grows the fitted spheres. **Contact radius** adds thickness to the moving chain. **Simulation radius** controls inertia. These one-way sphere constraints can reduce clipping. Thin surfaces, fast motion and large gaps between proxies can still let geometry intersect.
 
+## Export an accessory
+
+Choose an imported accessory mesh as the active object and leave batch export off for a standalone mod. A compatible asset such as Faessy’s Hat01 has a skeleton and rendering physics, with no native body physics, shadow physics or post-process reference. Keep its original SkeletalMesh JSON next to the `.uemodel`. The mesh name does not have to end with Hat01. Existing projects can use the same import.
+
+The builder checks the original material slots, socket parameters and LOD settings, then rebuilds supported area-weighted sampling regions from cooked triangles. When packaging a body, hair and accessories together with separate hair output, accessories stay in the main package.
+
 ## Choose what to package
 
 In Object Mode, the first menu in the build section sets **texture scope**. Its options appear in this order.
@@ -221,7 +230,7 @@ The second menu controls **State variants**. All three choices retain their orig
 | --- | --- | --- |
 | 1 | Automatic State mapping | Retains compatible State geometry for unchanged regions. Changed islands are matched geometrically. Paint-only edits use nearby vertices in the same original slot. |
 | 2 | Use the current appearance for all variants | Reuses the regular mesh FBX for every automatically included compatible State sibling. The final check compares the cooked LOD data, including sections and skin weights. |
-| 3 | Selected meshes only | Skips automatic sibling discovery. |
+| 3 | Selected meshes only | Ignores State discovery, cross-directory search and saved extra target paths. Scene compatibility still runs. |
 
 **To replace the whole body and hair**, leave the matching `_StateNN_` files and their metadata in their original source folders. Import the regular `Body01` and `Hair01` only. Select both, enable batch export and choose option 2. Check that the export preview lists the expected siblings. An explicitly selected State mesh takes priority and is exported independently, so leave it out of the selection for this workflow. A part without a matching State file only gets its regular package. The builder requires compatible skeletons, materials and metadata. Each replacement keeps its own game package path.
 
@@ -283,11 +292,29 @@ Rebuild older packages to include the new preview logic. The animation host load
 | --- | --- |
 | Switches or palettes | The panel restores saved sections and colors even while closed. With active physics it also handles preview recovery. |
 | Active physics without controls | `ABP_CloakHost` loads `WBP_SPMotion`. This invisible helper has no buttons, hotkeys, cursor capture or panel save data. |
-| No controls and no active physics | No preview helper is added. |
+| No controls and no active physics | A silent helper is included only if extra sections must follow native visibility. |
 
 Version 1.4.15 can restore post-processing again when the game reuses the same preview component and disables it repeatedly. A short retry delay prevents continuous attempts. Allow a moment after changing screens. Recovery requires a visible, updating component with post-processing disabled. Paused components, followers, components with bone updates stopped and components with ticking disabled are left alone.
 
-Test several trips between gameplay, team preview and character view. Watch the same sleeve or accessory on each return. With a panel, also check that colors and outfit choices persist with the panel closed. The controller releases the cursor when it loses its active target and eventually stops searching an empty scene. A different Unreal world still needs a running host of its own.
+### Automatic game container patching (Team, CharShow, Plot)
+
+Team visibility, showcase and story checks are automatic for eligible body builds. Hair-only, accessory-only and standalone PNG exports skip body-specific scene processing. The builder reads available game assets locally and puts applicable overrides in the mod. Game files remain unchanged.
+
+The worker looks for an existing game installation through `SP_GAME_DIR` or the local FModel configuration, and for Oodle in the configured UE installation, FModel data or an explicit `SP_OODLE_DLL` location. You can also provide exported actor and team files in the scene's plot directory or the character's `SP_Actors` folder. Each build reads the current files. The worker does not reuse old extracted scene assets based on mesh size or name.
+
+Open **查看场景兼容清单** in the build status area to see `compatibility.txt`. Check the entries for missing inputs, skipped actors, companion meshes and any extra packages. When the game source is unavailable, the worker uses available local inputs and reports the coverage gap. Check for overlapping package paths before installing multiple mods.
+
+- **Team screen visibility (`CDA_PawnAvatar_*`)** — Registers resident added slots and default-visible switchable slots into the character's `MainBody` visibility groups so parts remain visible on team screens without any external loader module.
+- **Character showcase (`CharShow`)** — Clears conflicting `OverrideMaterials` slots on `CharShow_<Hero>_Role.umap` (only when a non-placeholder slot conflicts with the level override; otherwise no `.umap` is emitted) and clears `bDisablePostProcessBlueprint` on the target body component inside `BP_*_CharShow`.
+- **Plot actors and co-skeleton followers (`PDA_*`)** — Routes same-character plot actors with explicit post-processing to `ABP_CloakHost`, filters foreign disguise actors, and preserves card/dealer actors while embedding `ABP_SPFollowEntry` into an eligible co-skeleton accessory (verified with `SPCheck -FollowTest`).
+
+Test several trips between gameplay, team preview and character view. Check that colors, physics and visibility survive re-entry. A preview in a separate world with no active controller still needs an entry point.
+
+### Cross-directory and reduced-skeleton variants
+
+**自动搜索跨目录变体** starts off. Enabling this option checks other subfolders of the same Hero and matching Boss directories for compatible bodies. The automatic check compares source geometry, topology, UVs, material sections and rest pose. The same-directory State workflow is independent.
+
+For a specific target, enter one or more paths to compatible Hero, Boss or NPC bodies in **额外变体网格**. This works with automatic search off. Use a single regular Body source. The active object may be an accessory if that body is also selected. An ambiguous source stops the build. The retarget operation runs on a disposable copy, maps missing bones to compatible ancestors and shares controls with the source. A smaller skeleton can change deformation. Review each target and test its animation before distributing a mod.
 
 ## Troubleshooting
 
@@ -308,7 +335,7 @@ Test several trips between gameplay, team preview and character view. Watch the 
 
 ## Limits and tested scope
 
-- Testing used Blender 5.0.1, UE 5.4.4 and CPython 3.14 x64. Both panel and physics-only previews recovered repeatedly in UE 5.4.4. Repeated switching with a panel was also confirmed in game. These results cover the tested configurations only.
-- Real hair testing used Ashley. Synthetic two-LOD tests covered hair without special effects, empty or missing dynamic parameters and repeated materials. Unsupported structures such as weighted hair sampling, bone-filtered regions, ambiguous derived slots, cloth or native morph targets may stop export. The body export path does not reconstruct area-weighted sampling regions.
+- Testing used Blender 5.0.1, UE 5.4.4 and CPython 3.14 x64. The 1.5.0 checks included an accessory-only build, batch packaging, team previews and a physics-only build. Earlier game feedback applies to earlier builds.
+- Real hair testing used Ashley. Synthetic two-LOD tests covered hair without special effects, empty or missing dynamic parameters and repeated materials. Unsupported structures such as weighted whole-mesh sampling, bone-filtered regions, ambiguous derived slots, cloth or native morph targets may stop export. The body export path does not reconstruct area-weighted sampling regions.
 - Distant levels reuse the edited LOD0 geometry at the recorded screen-size thresholds. Complex meshes may cost more to render at a distance.
 - Container checks and editor tests do not establish in-game compatibility. Appearance, physics and controls still need testing in the intended game version.
