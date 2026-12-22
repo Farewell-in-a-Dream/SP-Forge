@@ -28,7 +28,7 @@ Install these components before the first build. You only need one SP Forge down
 | Visual Studio C++ Build Tools | Install the Desktop development with C++ workload, MSVC v143 x64/x86 tools and a Windows 10 or 11 SDK. The full Visual Studio IDE is optional. |
 
 
-Expand the **lower settings panel** in the SP sidebar. The optional [panel background](#hotkeys-and-colors) comes first. The six build settings follow in this order.
+Expand the **lower settings panel** in the SP sidebar. The optional [panel background](#hotkeys-and-colors) comes first. The build settings follow in this order.
 
 | Position | Setting | Suggested value |
 | --- | --- | --- |
@@ -36,8 +36,10 @@ Expand the **lower settings panel** in the SP sidebar. The optional [panel backg
 | 2 | Output directory | A writable folder outside the source tree and any game `Paks` folder. |
 | 3 | UE 5.4 | Select the installation root containing `Engine`, for example `D:\Epic Games\UE_5.4`. |
 | 4 | Python | Select the standalone interpreter, for example `C:\Python314\python.exe`. |
-| 5 | Keep FBX | Leave off unless you need the intermediate export for diagnosis. |
-| 6 | Test panel in UE | Leave on to exercise generated controls and check saved settings. |
+| 5 | Extra variant meshes | Optional semicolon- or newline-separated `.uemodel` paths for cross-directory or reduced-skeleton variants (automatic ancestor-bone weight folding and shared panel controls). |
+| 6 | Plot actor directory | Optional local folder containing extracted plot `PDA_*` `.uasset` files; leave blank to read automatically from local game containers when configured. |
+| 7 | Keep FBX | Leave off unless you need the intermediate export for diagnosis. |
+| 8 | Test panel in UE | Leave on to exercise generated controls and check saved settings. |
 
 These settings belong to the Blender scene. Save the `.blend` to keep them. On a different machine, check the UE and Python paths again. Allow time for the first build to compile the editor modules. You can leave the Unreal Editor closed.
 
@@ -286,6 +288,15 @@ Rebuild older packages to include the new preview logic. The animation host load
 | No controls and no active physics | No preview helper is added. |
 
 Version 1.4.15 can restore post-processing again when the game reuses the same preview component and disables it repeatedly. A short retry delay prevents continuous attempts. Allow a moment after changing screens. Recovery requires a visible, updating component with post-processing disabled. Paused components, followers, components with bone updates stopped and components with ticking disabled are left alone.
+
+### Automatic game container patching (Team, CharShow, Plot)
+
+When a local game installation is discoverable via `SP_GAME_DIR` (or FModel `AppSettings.json` / `SP_FMODEL_SETTINGS`) together with an Oodle library (`SP_OODLE_DLL`, FModel `.data`, or the UE 5.4 installation), the background worker reads the native IoStore containers directly (ignoring mod directories) and applies four offline patches before finalizing the output container:
+
+- **Team screen visibility (`CDA_PawnAvatar_*`)** — Registers resident added slots and default-visible switchable slots into the character's `MainBody` visibility groups so parts remain visible on team screens without any external loader module.
+- **Character showcase (`CharShow`)** — Clears conflicting `OverrideMaterials` slots on `CharShow_<Hero>_Role.umap` (only when a non-placeholder slot conflicts with the level override; otherwise no `.umap` is emitted) and clears `bDisablePostProcessBlueprint` on the target body component inside `BP_*_CharShow`.
+- **Plot actors and co-skeleton followers (`PDA_*`)** — Routes same-character plot actors with explicit post-processing to `ABP_CloakHost`, filters foreign disguise actors, and preserves card/dealer actors while embedding `ABP_SPFollowEntry` into an eligible co-skeleton accessory (verified with `SPCheck -FollowTest`).
+- **Cross-directory & reduced-skeleton variants** — Automatically discovers exact same-look `Boss/` siblings when variant mode is active, and supports explicit `.uemodel` paths in **Extra variant meshes** (`sp_extra_variants`) with rest-pose gating, ancestor-bone weight folding, and shared panel controls/save state.
 
 Test several trips between gameplay, team preview and character view. Watch the same sleeve or accessory on each return. With a panel, also check that colors and outfit choices persist with the panel closed. The controller releases the cursor when it loses its active target and eventually stops searching an empty scene. A different Unreal world still needs a running host of its own.
 

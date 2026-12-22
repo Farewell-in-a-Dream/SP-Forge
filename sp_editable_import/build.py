@@ -59,7 +59,7 @@ def prepare(obj,mode):
     return dict(**layout,**refs,**extra,object=meta['name'],mesh_object=obj.name,source_sha256=meta['sha256'],bone_count=count,uv_count=meta['uv_count'],
                 weight_preview=weight_preview,notices=notices,
                 sidecar_source=meta.get('source',''),sidecar_sha256=meta.get('sidecar_sha256',''),
-                slots=slots,original_slots=len(meta['slots']),controls=controls,panel_key=key,namespace=ns,textures=textures,skipped=skipped)
+                slots=slots,original_slots=len(meta['slots']),native_slots=len(meta['slots']),controls=controls,panel_key=key,namespace=ns,textures=textures,skipped=skipped)
 
 def selected(ctx):
     obj=ctx.active_object;require(obj and obj.type=='MESH' and 'sp_origin' in obj,'请选中导入的网格')
@@ -82,20 +82,46 @@ def missing_hair_colors(ctx):
 HAIR_NOTICE='头发已配色但未选入，本次面板不含发色切换'
 
 
+def _is_retarget(plan):
+    return plan.get('variant',{}).get('mode')=='RETARGET'
+
+
+def _validate_control_groups(plans):
+    """Validate non-retarget control groups and verify RETARGET mirrors match their source."""
+    primary=[p for p in plans if not _is_retarget(p)]
+    groups=job_control_groups(primary)
+    by_pkg={p['package']:p for p in primary}
+    for p in plans:
+        if not _is_retarget(p) or not p['controls']:
+            continue
+        src_pkg=p.get('variant',{}).get('source_package','')
+        src=by_pkg.get(src_pkg)
+        require(src is not None,'异骨架/同款变体找不到对应的主身体网格计划：'+p['package'])
+        require(p['panel_key']==src['panel_key'],'变体面板键与主网格不一致 '+p['object'])
+        require(len(p['controls'])==len(src['controls']),'变体控制器数量与主网格不一致 '+p['object'])
+        for a,b in zip(p['controls'],src['controls']):
+            require(a.get('key')==b.get('key') and a.get('kind')==b.get('kind')
+                    and len(a.get('choices',()))==len(b.get('choices',())),
+                    '变体镜像控制器与主网格不匹配 '+p['object'])
+    return groups
+
+
 def share_panels(plans):
     """Pool only equivalent controls on compatible variants, without changing any Blender data."""
     groups={}
     for p in plans:
         if not p['controls']:continue
         original=p['original_slots']
-        layout=tuple((s['slot'] if i<original else '',s['material']) for i,s in enumerate(p['slots']))
+        layout=tuple((s['slot'] if i<original else '',s['material'],s.get('placeholder',False),
+                      s.get('visibility_source_index')) for i,s in enumerate(p['slots']))
         keys=tuple(json.dumps({k:v for k,v in c.items() if k!='node'},sort_keys=True) for c in p['controls'])
         signature=(re.sub(r'_State[0-9]+_', '_',p['package']),p['skeleton'],p['post'],p['bone_count'],len(p['screens']),original,layout,p['panel_key'],keys,json.dumps(p.get('physics_chains',[]),sort_keys=True))
         groups.setdefault(signature,[]).append(p)
     if not groups:return
-    # Stable order regardless of active object. Each mesh family owns its own
-    # post-process host. They all locate the same widget and save data.
-    families=sorted(groups.values(),key=lambda g:min(p['package'] for p in g))
+    # Stable order regardless of active object. Keep primary Hero families ahead of
+    # cross-directory Boss/NPC retarget routes so the primary body always owns the
+    # shared widget and save data.
+    families=sorted(groups.values(),key=lambda g:(all(_is_retarget(p) for p in g),min(p['package'] for p in g)))
     routes=[];panel_key=families[0][0]['panel_key']
     for group in families:
         require(len(group)<=16,'同一面板最多支持 16 个网格')
@@ -103,21 +129,31 @@ def share_panels(plans):
         peers=[p['package'] for p in ordered]
         first=ordered[0]
         require(first['panel_key']==panel_key,'同一角色的部件蓝图需使用相同面板键 '+panel_key)
-        routes.append(dict(peers=peers,namespace=first['namespace'],lods=len(first['screens']),original_slots=first['original_slots'],
-            slots=[dict(slot=x['slot'],material=x['material']) for x in first['slots']],controls=first['controls']))
+        route_slots=[]
+        for x in first['slots']:
+            spec=dict(slot=x['slot'],material=x['material'],placeholder=x.get('placeholder',False))
+            if 'visibility_source_index' in x:
+                spec['visibility_source_index']=x['visibility_source_index']
+            route_slots.append(spec)
+        route=dict(peers=peers,namespace=first['namespace'],lods=len(first['screens']),
+            original_slots=first['original_slots'],native_slots=first.get('native_slots',first['original_slots']),
+            slots=route_slots,controls=first['controls'])
+        if _is_retarget(first):
+            route['shared_controls_from']=first['variant']['source_package']
+        routes.append(route)
         for i,p in enumerate(group):
             p.update(peer_meshes=peers,namespace=first['namespace'],reuse_host=i>0)
             # Only user-created slots get a common runtime name. Keep their material IDs local.
             for j in range(p['original_slots'],len(p['slots'])):
                 p['slots'][j]['slot']=first['slots'][j]['slot']
 
-    job_control_groups(plans)
+    _validate_control_groups(plans)
     if len(families)>1:
-        name=families[0][0]['namespace'];first=True
+        owner=families[0][0]
+        name=owner['namespace']
         for p in plans:
             if p['controls']:
-                p.update(routes=routes,widget_namespace=name,reuse_widget=not first)
-                first=False
+                p.update(routes=routes,widget_namespace=name,reuse_widget=(p is not owner))
 
 def make_job(ctx):
     scene=ctx.scene;targets=selected(ctx);plans=[]
@@ -127,15 +163,25 @@ def make_job(ctx):
         except ValueError as exc:raise ValueError(obj.name+' · '+str(exc)) from exc
     require(len({p['root'] for p in plans})==1,'一次只能导出同一个角色目录的网格')
     require(len({p['package'].casefold() for p in plans})==len(plans),'同一网格选中了多个分离件或副本，请先以原网格为活动对象 Ctrl+J 合并分离件，或取消选择重复副本')
-    if scene.sp_variants!='OFF':
+    from .variant_retarget import parse_extra_variant_paths
+    extra_variants=parse_extra_variant_paths(getattr(scene,'sp_extra_variants',''),abspath_fn=bpy.path.abspath)
+    if scene.sp_variants!='OFF' or extra_variants:
         from .variants import expand_variants
-        expand_variants(plans,targets,scene.sp_variants)
-    # User selection order can place a State mesh ahead of its base. Build
+        expand_variants(plans,targets,scene.sp_variants,extra_variants=extra_variants)
+    # User selection order can place a State or retarget mesh ahead of its base. Build
     # ordinary meshes first so checks can load them when verifying siblings.
-    pairs=sorted(zip(plans,targets),key=lambda pair:(bool(re.search(r'_State[0-9]+_',pair[0]['object'])),pair[0]['package']))
+    pairs=sorted(zip(plans,targets),key=lambda pair:(_is_retarget(pair[0]),bool(re.search(r'_State[0-9]+_',pair[0]['object'])),pair[0]['package']))
     plans=[p for p,o in pairs];targets=[o for p,o in pairs]
     share_panels(plans)
     include_colors(plans)
+    from .plot_support import collect_sources
+    plot=collect_sources(plans,scene)
+    for p,rows in zip(plans,plot['sources_by_plan']):
+        p['plot_sources']=rows
+        if getattr(scene,'sp_plot_dir',''):
+            p['avatar_source_folder']=bpy.path.abspath(scene.sp_plot_dir)
+    if plans and plot['notices']:
+        plans[0].setdefault('notices',[]).extend(plot['notices'])
     return configure_job(scene,plans,targets)
 
 def background_settings(scene, plans):
@@ -314,7 +360,7 @@ class SPCheck(bpy.types.Operator):
                     if len(rows)>1:ui.label(text=f"{key} · 共用按钮「{rows[0]['label']}」· {len(rows)} 个实例 · {len(rows[0]['images'])} 档（含原图）",icon='LINKED')
                 if unique:ui.label(text=f'切换面板  {len(unique)} 个按钮  {(len(unique)+9)//10} 页',icon='WINDOW')
                 for p in plans:
-                    ui.label(text=p['object']+({'AUTO':'  ·  自动映射','SAME':'  ·  统一使用当前造型'}.get(p.get('variant',{}).get('mode'),'')),icon='MESH_DATA');ui.label(text=f"{len(p['slots'])} 槽  ·  {len(p['screens'])} 档  ·  {len({c['key'] for c in p['controls']})} 组切换")
+                    ui.label(text=p['object']+({'AUTO':'  ·  自动映射','SAME':'  ·  统一使用当前造型','RETARGET':'  ·  异骨架/同款自动映射'}.get(p.get('variant',{}).get('mode'),'')),icon='MESH_DATA');ui.label(text=f"{len(p['slots'])} 槽  ·  {len(p['screens'])} 档  ·  {len({c['key'] for c in p['controls']})} 组切换")
                     if not p.get('variant'):
                         for notice in p.get('notices',[]):ui.label(text=notice,icon='INFO')
                         weights=p['weight_preview']

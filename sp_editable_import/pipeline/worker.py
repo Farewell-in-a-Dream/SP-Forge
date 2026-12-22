@@ -5,18 +5,19 @@ import os,sys,json,shutil,subprocess,tempfile,traceback,zipfile,hashlib,re
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 sys.path.insert(1,str(HERE.parent))
-if sys.version_info[:2]!=(3,14):
+if __name__=='__main__' and sys.version_info[:2]!=(3,14):
     problem='失败 · 后台程序需要 Windows x64 Python 3.14，请在构建设置中核对路径'
     (Path(sys.argv[1])/'status.txt').write_text(problem,encoding='utf8')
     raise SystemExit(problem)
 from delivery import extra_textures, job_control_groups,valid_pkg,require,digest,local,resolve_source,valid_key,palette_packages,texture_only_plan,assign_streaming
-from sp_pack import read,put_container,id64,make_mesh,new_store,finalize_store,decode,store_rows,preflight,getbody,objecthash,tags,U
+from sp_pack import read,put_container,id64,make_mesh,new_store,finalize_store,decode,store_rows,preflight,getbody,objecthash,tags,U,replace_store_dependencies
 from sp_global import _parse_name_batch
 from texcheck import prepare_png,verify_texture
 from hair_profile import verify_hair_profile,read_hair_profile,hair_slots
 from sidecar import read_sidecar,sidecar_stamp
+from avatar_visibility import visibility_sync,avatar_visibility_bindings
 
-OUT=Path(sys.argv[1]).resolve()
+OUT=Path(sys.argv[1]).resolve() if __name__=='__main__' else Path.cwd()
 LOG=OUT/'logs'
 FLAGS=['-unattended','-NoCrashDialog','-nosplash','-NoAnalytics','-UTF8Output']
 
@@ -58,6 +59,9 @@ def calls(raw,path):
 def dynamics(plan):
     return any(c['enabled'] for c in plan.get('physics_chains',()))
 
+def host_required(plan):
+    return (bool(plan['controls']) and not plan.get('passive_palette')) or dynamics(plan) or bool(visibility_sync(plan))
+
 def verify(a,p):
     info=decode(a);boundary=preflight(a,info);first=info['first'];slots=p['slots']
     skin=first['skin']
@@ -79,7 +83,7 @@ def verify(a,p):
     for (_,mi),s in zip(info['slots'],slots,strict=True):
         check_object(mi,s['material'],s['slot'])
     props,_=tags(e,names)
-    post=p['namespace']+'/ABP_CloakHost' if (p['controls'] and not p.get('passive_palette')) or dynamics(p) else p['post']
+    post=p['namespace']+'/ABP_CloakHost' if host_required(p) else p['post']
     for key,package in [('Skeleton',p['skeleton']),('PhysicsAsset',p['phys']),('ShadowPhysicsAsset',p['shadow']),
                         ('RenderingPhysicsAsset',p['rendering']),('PostProcessAnimBlueprint',post)]:
         raw=props[key][-1] if key in props else bytes(4)
@@ -150,6 +154,21 @@ def partitions(name,plans,packages,extra):
     return result
 
 
+def _attach_visibility_sync(plan):
+    rows=visibility_sync(plan)
+    if rows:
+        plan['visibility_sync']=[dict(slot=m['slot_index'],source=m['source_index']) for m in rows]
+    else:
+        plan.pop('visibility_sync',None)
+    for route in plan.get('routes',()):
+        r_rows=visibility_sync(route)
+        if r_rows:
+            route['visibility_sync']=[dict(slot=m['slot_index'],source=m['source_index']) for m in r_rows]
+        else:
+            route.pop('visibility_sync',None)
+    return rows
+
+
 def run():
     LOG.mkdir(exist_ok=True);job=json.loads((OUT/'build.json').read_text(encoding='utf8'));plans=job['plans'];name=job['name']
     require(re.fullmatch('[A-Za-z0-9_]{1,64}',name),'非法包名')
@@ -181,7 +200,31 @@ def run():
         def ue(args,label):
             if '-run=SPCheck' in args and os.environ.get('SPFORGE_TEST_FIVE')=='1':args=[*args,'-TestFive']
             call(editor,[str(project/'SilverPalace.uproject'),*args,*FLAGS,'-nullrhi','-nop4','-nosound','-NoLiveCoding','-DDC='+ddc],project,label)
-        packages=[];textures={};exported={}
+        packages=[];textures={};exported={};actors={}
+        avatars={};avatar_reports={};avatar_warnings={}
+        followers={};embedded_followers={};plot_preserved={};plot_skipped_disguise={}
+        charshow_bps={};charshow_maps={}
+        store=None
+        plot_blobs_cache=None
+        if not standalone:
+            try:
+                import game_iostore
+                store=game_iostore.open_default(engine=job['engine'])
+            except Exception as exc:
+                print('警告 · 原生 IoStore 打开失败，自动提取降级跳过：',exc,flush=True)
+                store=None
+        def load_plot_blobs():
+            nonlocal plot_blobs_cache
+            if plot_blobs_cache is None:
+                plot_blobs_cache=[]
+                if store is not None:
+                    pda_pkgs=[pkg for pkg in store.list_packages('/Game/LogicRes/DevelopGame/Plot/AvatarMeshAsset')
+                              if pkg.rsplit('/',1)[-1].startswith('PDA_')]
+                    for pda_pkg in pda_pkgs:
+                        blob=store.read_package(pda_pkg)
+                        if blob:plot_blobs_cache.append((pda_pkg,blob))
+            return plot_blobs_cache
+        plan_mesh_packages={x['package'] for x in plans}
         skipped={r['package']:r for p in (plans or [standalone]) for r in p.get('skipped',[])}
         artwork=job.get('panel_art')
         def stage_background(p,part):
@@ -221,9 +264,137 @@ def run():
             require(res.get('pass') and len(res['textures'])==len(textures),'UE 贴图导入检查未通过')
             save(LOG/'import.json',res)
         for i,p in enumerate(plans):
-            layout=resolve_source(Path(p['root'])/p['character_path']);require(layout['package']==p['package'] and layout['root']==p['root'] and digest(Path(p['root'])/p['character_path'])==p['source_sha256'],'源目录已变化')
+            model_path=Path(p['root'])/p['character_path']
+            if p.get('variant',{}).get('mode')=='RETARGET':
+                from variant_retarget import resolve_variant_source
+                layout=resolve_variant_source(model_path)
+            else:
+                layout=resolve_source(model_path)
+            require(layout['package']==p['package'] and layout['root']==p['root'] and digest(model_path)==p['source_sha256'],'源目录已变化')
             for k in ('package','skeleton','rendering','namespace'):valid_pkg(p[k])
             source=check_sidecar(p)
+            p['plot_packages']=[]
+            p['follow_packages']=[]
+            p['avatar_packages']=[]
+            p['charshow_bp_packages']=[]
+            p['charshow_map_packages']=[]
+            bindings=avatar_visibility_bindings(p)
+            if bindings:
+                from avatar_visibility import candidates,patch
+                for avatar_src in candidates(p,engine=job['engine']):
+                    data=patch(avatar_src.read_bytes(),p['package'],bindings)
+                    if not data:continue
+                    avatar_package,avatar_payload,avatar_refs,report=data
+                    valid_pkg(avatar_package)
+                    require(avatars.setdefault(avatar_package,(avatar_payload,avatar_refs))==(avatar_payload,avatar_refs),
+                            '同一角色配置匹配到不同的显隐数据 '+avatar_package)
+                    avatar_reports[avatar_package]=report
+                    if avatar_package not in p['avatar_packages']:p['avatar_packages'].append(avatar_package)
+                    print('编队显示组',avatar_package,report['added'],flush=True)
+                if not p['avatar_packages']:
+                    warn='未找到对应的 CDA_PawnAvatar 编队显示配置，已跳过显隐名单自动补齐'
+                    avatar_warnings[p['package']]=warn
+                    print('警告 ·',p['object'],warn,flush=True)
+            if host_required(p) and p.get('post'):
+                from plot_routes import classify_actor,redirect_actor,check_follower_route
+                from follow_mesh import inspect_follower
+                def register_plot_actor(raw,explicit_follower=None):
+                    info=classify_actor(raw,p['package'],p['post'])
+                    if not info:return False
+                    actor_pkg=valid_pkg(info['package'])
+                    if info['kind']=='skip_disguise':
+                        plot_skipped_disguise[actor_pkg]=info.get('reason','foreign disguise')
+                        print(p['object'],'拦截异角伪装剧情演员',actor_pkg,info.get('reason',''),flush=True)
+                        return True
+                    if info['kind']=='dealer_follow' or explicit_follower:
+                        chosen=None
+                        cand_sources=[]
+                        if explicit_follower:
+                            ep=Path(explicit_follower).resolve(strict=True)
+                            cand_sources.append((None,ep.read_bytes()))
+                        elif store is not None:
+                            for cand_pkg in info.get('follower_candidates',()):
+                                if cand_pkg in plan_mesh_packages:continue
+                                fraw=store.read_package(cand_pkg)
+                                if fraw:cand_sources.append((cand_pkg,fraw))
+                        for cand_pkg,fraw in cand_sources:
+                            try:
+                                checked_pkg=valid_pkg(inspect_follower(fraw,p['skeleton']))
+                                if checked_pkg in plan_mesh_packages:continue
+                                check_follower_route(raw,p['package'],p['post'],checked_pkg)
+                            except ValueError:
+                                continue
+                            prior_f=followers.get(checked_pkg)
+                            require(prior_f is None or prior_f==(fraw,p['skeleton']),'同一跟随启动件匹配到不同骨架 '+checked_pkg)
+                            followers[checked_pkg]=(fraw,p['skeleton'])
+                            if checked_pkg not in p['follow_packages']:p['follow_packages'].append(checked_pkg)
+                            chosen=checked_pkg
+                            break
+                        plot_preserved[actor_pkg]=dict(
+                            kind=info['kind'],follower=chosen,
+                            candidates=list(info.get('follower_candidates',())),
+                            has_part_config=bool(info.get('has_part_config')),
+                        )
+                        print(p['object'],'保留原牌桌/跟随剧情演员',actor_pkg,'-> 启动件:',chosen,flush=True)
+                        return True
+                    host=p['namespace']+'/ABP_CloakHost'
+                    redirected,imports=redirect_actor(raw,p['package'],p['post'],host)
+                    prior=actors.get(actor_pkg)
+                    require(prior is None or prior==(redirected,imports),'同一剧情演员匹配到不同的角色面板 '+actor_pkg)
+                    actors[actor_pkg]=(redirected,imports)
+                    if actor_pkg not in p['plot_packages']:p['plot_packages'].append(actor_pkg)
+                    return True
+                if p.get('plot_sources'):
+                    for item in p['plot_sources']:
+                        path=Path(item['path']).resolve(strict=True)
+                        require(path.suffix.lower()=='.uasset' and path.stat().st_size<16*1024*1024,
+                                '剧情源文件异常 '+str(path))
+                        raw=path.read_bytes()
+                        require(hashlib.sha256(raw).hexdigest()==item['sha256'],'剧情演员源文件已变化 '+path.name)
+                        explicit_f=item.get('follower_path') if item.get('follower_present') else None
+                        if explicit_f:
+                            fp=Path(explicit_f).resolve(strict=True)
+                            require(hashlib.sha256(fp.read_bytes()).hexdigest()==item.get('follower_sha256',''),
+                                    '剧情跟随件源文件已变化 '+fp.name)
+                        register_plot_actor(raw,explicit_follower=explicit_f)
+                elif store is not None:
+                    mesh_leaf_bytes=p['object'].encode('ascii')
+                    cache_dir=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'SPForge'/'PlotSources'/p['source_sha256']
+                    for pda_pkg,raw in load_plot_blobs():
+                        if mesh_leaf_bytes not in raw:continue
+                        if register_plot_actor(raw):
+                            try:
+                                cache_dir.mkdir(parents=True,exist_ok=True)
+                                dest=cache_dir/(pda_pkg.rsplit('/',1)[-1]+'.uasset')
+                                if not dest.is_file() or dest.stat().st_size!=len(raw):
+                                    tmp_f=cache_dir/f'.{dest.name}.{os.getpid()}.tmp'
+                                    tmp_f.write_bytes(raw)
+                                    os.replace(tmp_f,dest)
+                            except OSError:
+                                pass
+                if p['plot_packages']:
+                    print(p['object'],'接管显式后处理的剧情演员',len(p['plot_packages']),flush=True)
+                if p['follow_packages']:
+                    print(p['object'],'启用共骨架跟随启动件',p['follow_packages'],flush=True)
+            if store is not None and not p.get('hair_profile'):
+                import charshow_patch
+                if host_required(p):
+                    for bp_pkg,bp_payload,bp_imports,bp_report in charshow_patch.patch_charshow_bps(p,store=store):
+                        valid_pkg(bp_pkg)
+                        prior_bp=charshow_bps.get(bp_pkg)
+                        require(prior_bp is None or prior_bp[:2]==(bp_payload,bp_imports),'同一 CharShow BP 匹配到不同修补数据 '+bp_pkg)
+                        charshow_bps[bp_pkg]=(bp_payload,bp_imports,bp_report)
+                        if bp_pkg not in p['charshow_bp_packages']:p['charshow_bp_packages'].append(bp_pkg)
+                        print('CharShow BP 解禁后处理',bp_pkg,len(bp_report['patched_exports']),flush=True)
+                map_hit=charshow_patch.patch_charshow_map(p,store=store)
+                if map_hit is not None:
+                    map_pkg,map_payload,map_imports,map_report=map_hit
+                    valid_pkg(map_pkg)
+                    prior_map=charshow_maps.get(map_pkg)
+                    require(prior_map is None or prior_map[:2]==(map_payload,map_imports),'同一 CharShow 关卡匹配到不同修补数据 '+map_pkg)
+                    charshow_maps[map_pkg]=(map_payload,map_imports,map_report)
+                    if map_pkg not in p['charshow_map_packages']:p['charshow_map_packages'].append(map_pkg)
+                    print('CharShow 关卡清零冲突覆盖槽',map_pkg,map_report['cleared_indices'],flush=True)
             for notice in p.get('notices',[]):print(p['object'],notice,flush=True)
             if p.get('hair_profile'):
                 require(source.get('source'),'找不到头发网格属性 JSON')
@@ -234,7 +405,9 @@ def run():
                 hair_slots(p)
                 require(p['screens']==p['hair_profile']['screens'] and p['rendering']==p['hair_profile']['rendering'],'头发 LOD 或渲染物理引用不符')
             else:
-                for k in ('phys','shadow','post'):valid_pkg(p[k])
+                for k in ('phys','shadow','post'):
+                    if k=='post' and not p[k] and p.get('variant',{}).get('mode')=='RETARGET':continue
+                    valid_pkg(p[k])
             if p.get('physics_chains') and p.get('hair_profile'):
                 # Existing unfiltered sampling regions cover all native bones.
                 sampling=p['hair_profile'].get('sampling')
@@ -274,7 +447,9 @@ def run():
             if job['keep_fbx']:shutil.copyfile(fbx,OUT/fbx.name)
             new=stage_images(part,layout,p['textures'])
             new.extend(stage_background(p,part))
-            p['textures']=new;save(project/'plan.json',p)
+            p['textures']=new
+            sync=_attach_visibility_sync(p)
+            save(project/'plan.json',p)
             status(f'[{i+1}/{len(plans)}] UE 导入网格和 {len(new)} 张贴图')
             ue(['-run=pythonscript','-script='+str(project/'setup.py'),'-NoShaderCompile'],'import'+str(i))
             res=json.loads((project/'result.json').read_text(encoding='utf8'));require(res.get('pass'),'UE 导入检查未通过');save(LOG/f'import{i}.json',res)
@@ -298,9 +473,27 @@ def run():
                                 (not cold or 'SP_VERIFY PASS: cold palette restored before any key' in log),
                                 '身体面板没有正确切换或恢复头发配色')
                 continue
-            if p['controls'] or dynamics(p):
-                status('生成 UE 物理骨动画蓝图' if dynamics(p) else '生成按键、双列控件和动画蓝图')
+            if host_required(p):
+                status('生成纯显隐跟随动画蓝图' if sync and not p['controls'] and not dynamics(p) else
+                       '生成 UE 物理骨动画蓝图' if dynamics(p) else '生成按键、双列控件和动画蓝图')
                 ue(['-run=SPPanel','-NoShaderCompile'],'panel'+str(i))
+                if sync:
+                    panel_log=(LOG/f'panel{i}.log').read_text(encoding='utf8',errors='replace')
+                    require(f'SP_PANEL VISIBILITY_SYNC slots={len(sync)}' in panel_log,
+                            '运行时显隐跟随器未确认生成')
+                    qa_args=['-run=SPCheck','-VisibilitySync','-NoShaderCompile']
+                    if os.environ.get('SPFORGE_TEST_FIVE')=='1':qa_args.append('-TestFive')
+                    ue(qa_args,'visibility'+str(i))
+                    verify_log=(LOG/f'visibility{i}.log').read_text(encoding='utf8',errors='replace')
+                    match=re.search(r'SP_VERIFY visibility-sync pairs=(\d+) lods=(\d+) no-input=1',verify_log)
+                    require(match and int(match.group(1))==len(sync) and int(match.group(2))>0,
+                            '运行时显隐同步测试未通过')
+                    p['visibility_sync_verified']=dict(pairs=int(match.group(1)),lods=int(match.group(2)),no_input=True)
+                    if job['verify_panel']:
+                        ue(['-run=SPCheck','-TeamPreview','-NoShaderCompile'],'formation'+str(i))
+                        team_log=(LOG/f'formation{i}.log').read_text(encoding='utf8',errors='replace')
+                        require('SP_TEAM PASS' in team_log,'未能恢复停用后处理的编队预览身体')
+                        p['visibility_sync_verified']['team_preview']=True
                 if dynamics(p):
                     status('验证 AnimDynamics 链和挂点')
                     probe=['-ProbeMotion'] if os.environ.get('SPFORGE_QA_MOTION')=='1' else []
@@ -310,8 +503,9 @@ def run():
                     if pairs:
                         require('SP_CONTACT verified pairs='+str(pairs) in (LOG/f'physics{i}.log').read_text(encoding='utf8',errors='replace'),'碰撞球与物理骨绑定检查不完整')
                 if not p['controls']:
-                    require('SP_MOTION_SILENT DONE' in (LOG/f'physics{i}.log').read_text(encoding='utf8',errors='replace'),
-                            '无开关版预览物理恢复验证未通过')
+                    if dynamics(p):
+                        require('SP_MOTION_SILENT DONE' in (LOG/f'physics{i}.log').read_text(encoding='utf8',errors='replace'),
+                                '无开关版预览物理恢复验证未通过')
                     packages.extend(p['namespace']+'/'+n for n in ('ABP_CloakHost','WBP_SPMotion'))
                     continue
                 if job['verify_panel']:
@@ -324,6 +518,12 @@ def run():
                         ue(['-run=SPCheck','-ReadBack','-NoShaderCompile'],'cold'+str(i))
                         cold=(LOG/f'cold{i}.log').read_text(encoding='utf8',errors='replace')
                         require('SP_VERIFY COLD DONE' in cold and 'SP_VERIFY DONE' in cold,'第二次启动未恢复面板位置或部件状态')
+                if job['verify_panel'] and p.get('follow_packages'):
+                    status('在 UE 内验证共骨架跟随启动件')
+                    ue(['-run=SPCheck','-FollowTest','-NoShaderCompile'],'follow'+str(i))
+                    flog=(LOG/f'follow{i}.log').read_text(encoding='utf8',errors='replace')
+                    require('SP_VERIFY FOLLOW DONE' in flog,'跟随启动件验证未通过')
+                    p['follow_verified']=list(p['follow_packages'])
                 widget=p.get('widget_namespace',p['namespace']);valid_pkg(widget)
                 host=p['namespace']+'/ABP_CloakHost'
                 if p.get('reuse_host'):require(host in packages,'共享动画蓝图尚未生成')
@@ -331,7 +531,9 @@ def run():
                 if p.get('reuse_widget',p.get('reuse_host')):
                     require(widget+'/WBP_Cloak' in packages,'共享面板尚未生成')
                 else:packages.extend(widget+'/'+n for n in ['WBP_Cloak','BP_SPOptions','WBP_SPDisk'])
-        packages+=sorted(textures);require(len(packages)==len(set(packages)),'目标重复')
+        packages+=(sorted(textures)+sorted(actors)+sorted(avatars)+
+                   sorted(followers)+sorted(charshow_bps)+sorted(charshow_maps))
+        require(len(packages)==len(set(packages)),'目标重复')
         # UE 5.4's legacy CookSinglePackage follows hard references. Only
         # cook the explicit manifest: external materials, physics and rigs
         # are supplied by the game and must stay external in the final store.
@@ -353,9 +555,10 @@ def run():
             suffix='' if not seq else str(seq)
             status(f'构建容器 {container}')
             for pkg in assets:
-                rel='SilverPalace/Content/'+pkg[6:]+'.uasset';f=cooked/rel
+                main_ext='.umap' if pkg in charshow_maps else '.uasset'
+                rel='SilverPalace/Content/'+pkg[6:]+main_ext;f=cooked/rel
                 require(f.is_file() and f.with_suffix('.uexp').is_file(),'缺少烘焙目标 '+rel)
-                for ext in ['.uasset','.ubulk','.uptnl']:
+                for ext in [main_ext,'.ubulk','.uptnl']:
                     path=f.with_suffix(ext)
                     if path.exists():lines.append(f'"{path}" "../../../{path.relative_to(cooked).as_posix()}"')
             status('UnrealPak 生成容器');(io/'io.txt').write_text('\n'.join(lines)+'\n',encoding='utf8')
@@ -368,6 +571,34 @@ def run():
             for p in owners:
                 k=uid(p['package']);chunks[k],paths=make_mesh(chunks[k],p['screens'],p['rendering'],plan=p);changes.append((id64(p['package']),paths,p['rendering']))
             chunks[cid]=new_store(chunks[cid],changes)
+            updated={}
+            for pkg in assets:
+                if pkg in avatars:
+                    chunks[uid(pkg)],updated[pkg]=avatars[pkg]
+                if pkg in actors:
+                    payload,imports=actors[pkg]
+                    require(uid(pkg) in chunks and payload and imports,'剧情原生数据或占位包缺失 '+pkg)
+                    chunks[uid(pkg)]=payload
+                    updated[pkg]=imports
+                if pkg in followers:
+                    from follow_mesh import embed_follower,ZenPackage
+                    orig_raw,skel_pkg=followers[pkg]
+                    merged=embed_follower(orig_raw,chunks[uid(pkg)],skel_pkg,entry='ABP_SPFollowEntry')
+                    merged_imports=ZenPackage(merged).packages
+                    chunks[uid(pkg)]=merged
+                    updated[pkg]=merged_imports
+                    embedded_followers[pkg]=(merged,merged_imports)
+                if pkg in charshow_bps:
+                    payload,imports,_=charshow_bps[pkg]
+                    chunks[uid(pkg)]=payload
+                    updated[pkg]=imports
+                if pkg in charshow_maps:
+                    payload,imports,_=charshow_maps[pkg]
+                    chunks[uid(pkg)]=payload
+                    updated[pkg]=imports
+            if updated:
+                chunks[cid]=replace_store_dependencies(chunks[cid],updated)
+                status('写入原生修补与路由包 '+str(len(updated)))
             header_bytes=len(chunks[cid])
             padding=(-header_bytes)%16
             if auto and seq==0 and padding!=8:
@@ -408,11 +639,29 @@ def run():
             del contents,chunks
         back=combined
         require(set(rows)=={id64(pkg) for pkg in packages},'合并清单不符')
+        for pkg,(payload,imports) in avatars.items():
+            require(back[uid(pkg)]==payload and rows.get(id64(pkg))==[id64(path) for path in imports],
+                    '编队显示名单及依赖回读不一致 '+pkg)
+        for actor,(payload,imports) in actors.items():
+            require(actor in packages and back[uid(actor)]==payload and rows[id64(actor)]==[id64(x) for x in imports],
+                    '剧情演员替换数据或依赖回读不一致 '+actor)
+            require(any(x.endswith('/ABP_CloakHost') for x in imports),'剧情演员未引用本次生成的面板动画蓝图 '+actor)
+        for fpkg,(payload,imports) in embedded_followers.items():
+            require(fpkg in packages and back[uid(fpkg)]==payload and rows[id64(fpkg)]==[id64(x) for x in imports],
+                    '跟随启动件内嵌数据或依赖回读不一致 '+fpkg)
+        for bp_pkg,(payload,imports,_) in charshow_bps.items():
+            require(bp_pkg in packages and back[uid(bp_pkg)]==payload and rows[id64(bp_pkg)]==[id64(x) for x in imports],
+                    'CharShow BP 修补数据或依赖回读不一致 '+bp_pkg)
+        for map_pkg,(payload,imports,_) in charshow_maps.items():
+            require(map_pkg in packages and back[uid(map_pkg)]==payload and rows[id64(map_pkg)]==[id64(x) for x in imports],
+                    'CharShow 关卡修补数据或依赖回读不一致 '+map_pkg)
         for p in plans:check_sidecar(p)
         checks=[verify(back[uid(p['package'])],p) for p in plans]
         verify_replacements(plans,checks)
+        sync_report={p['package']:dict(mappings=visibility_sync(p),runtime=p.get('visibility_sync_verified'))
+                     for p in plans if visibility_sync(p)}
         for p in plans:
-            if not (p['controls'] or dynamics(p)):continue
+            if not host_required(p):continue
             host=p['namespace']+'/ABP_CloakHost'
             if p.get('passive_palette'):
                 require(id64(host) not in rows and id64(host) not in rows[id64(p['package'])]
@@ -420,6 +669,12 @@ def run():
             else:
                 require(set(rows[id64(host)])=={id64(v) for v in (p['skeleton'],p['post']) if v},'动画引用发生变化')
             require(id64(p['skeleton']) not in rows,'不能覆盖游戏原始骨架')
+            sync=visibility_sync(p)
+            if sync:
+                host_blob=back[uid(host)]
+                require(calls(host_blob,'SkinnedMeshComponent/IsMaterialSectionShown') and
+                        calls(host_blob,'SkinnedMeshComponent/ShowMaterialSection'),
+                        '成品动画蓝图缺少显隐同步调用')
             if dynamics(p):
                 _,anim_names,_,_,_=getbody(back[uid(host)])
                 require('AnimNode_AnimDynamics' in anim_names,'动画蓝图缺少 UE 物理节点')
@@ -435,14 +690,21 @@ def run():
                     require(calls(observer,'SkeletalMeshComponent/SetDisablePostProcessBlueprint')
                             and all(x in observer for x in (b'SPInspectMotion',b'SPPreviousMotion')),
                             '成品缺少预览物理恢复逻辑')
+            if not p['controls'] and not dynamics(p):
+                require(bool(visibility_sync(p)) and id64(p['namespace']+'/WBP_Cloak') not in rows,
+                        '纯显隐跟随器意外缺少映射或包含面板')
             if not p['controls']:
                 helper=p['namespace']+'/WBP_SPMotion'
                 require(not rows[id64(helper)] and (helper+'.WBP_SPMotion_C').encode() in back[uid(host)],
-                        '无开关版物理观察器软引用或依赖异常')
+                        '无开关版预览观察器软引用或依赖异常')
                 motion=back[uid(helper)]
-                require(not any(calls(raw,symbol) for raw in (motion,back[uid(host)]) for symbol in
-                                ('PlayerController/IsInputKeyDown','GameplayStatics/SaveGameToSlot',
-                                 'PlayerController/ShowMouseCursor','SkinnedMeshComponent/ShowMaterialSection'))
+                if sync:
+                    require(calls(motion,'SkinnedMeshComponent/ShowMaterialSection') and
+                            calls(motion,'SkinnedMeshComponent/IsMaterialSectionShown'),
+                            '缺少编队预览身体显隐同步调用')
+                forbidden=['PlayerController/IsInputKeyDown','GameplayStatics/SaveGameToSlot','PlayerController/ShowMouseCursor']
+                if not sync:forbidden.append('SkinnedMeshComponent/ShowMaterialSection')
+                require(not any(calls(raw,symbol) for raw in (motion,back[uid(host)]) for symbol in forbidden)
                         and b'WBP_Cloak' not in motion and b'WBP_Cloak' not in back[uid(host)],
                         '预览物理引入了多余的面板操作')
                 continue
@@ -472,7 +734,15 @@ def run():
         with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED,compresslevel=5) as z:
             for f in stage.iterdir():z.write(f,f.name)
         with zipfile.ZipFile(archive) as z:require({k:hashlib.sha256(z.read(k)).hexdigest() for k in z.namelist()}==hashes,'ZIP 校验未通过')
-        save(OUT/'verified.json',dict(meshes=checks,packages=packages,textures=report,skipped=list(skipped.values()),sha256=hashes,containers=manifest,blocks=sum(r["blocks"] for r in manifest),version=info.version))
+        save(OUT/'verified.json',dict(meshes=checks,packages=packages,textures=report,visibility_sync=sync_report,
+                                      avatar_visibility=avatar_reports,avatar_warnings=avatar_warnings,
+                                      plot_actors=sorted(actors),plot_preserved=plot_preserved,
+                                      plot_skipped_disguise=plot_skipped_disguise,
+                                      followers=sorted(embedded_followers),
+                                      charshow_bps={k:v[2] for k,v in charshow_bps.items()},
+                                      charshow_maps={k:v[2] for k,v in charshow_maps.items()},
+                                      skipped=list(skipped.values()),sha256=hashes,containers=manifest,
+                                      blocks=sum(r["blocks"] for r in manifest),version=info.version))
         stage.rename(OUT/'package');archive.rename(archive.with_suffix(''))
         if artwork:(OUT/'panel_background.png').unlink(missing_ok=True)
         for i in range(len(plans)):(OUT/f'{i}.blend').unlink(missing_ok=True)

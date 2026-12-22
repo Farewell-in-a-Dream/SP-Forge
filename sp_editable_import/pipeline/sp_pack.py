@@ -177,6 +177,56 @@ def new_store(a,changes):
  result=a[:4]+u(4)+a[8:20+n*8]+u(len(data))+bytes(data)+bytes(24)
  check(store_rows(result)==rows,'store mismatch');return result
 
+def package_uid(path):
+ """Return the cooked IoStore export chunk id for a package path."""
+ return id64(path).to_bytes(8,'little')+b'\0\0\0\1'
+
+def replace_store_dependencies(raw,updates):
+ """Replace exact package-store imports for cooked packages, preserving all other rows."""
+ rows=store_rows(raw)
+ for package,imports in updates.items():
+  key=id64(package)
+  check(key in rows,'missing package-store row for replacement '+package)
+  check(len(imports)==len(set(imports)),'duplicate replacement import '+package)
+  rows[key]=[id64(path) for path in imports]
+ n=len(rows);data=bytearray(16*n)
+ for j,ids in enumerate(rows.values()):
+  if ids:
+   struct.pack_into('<II',data,j*16,len(ids),len(data)-16*j)
+   data+=b''.join(map(q,ids))
+ result=raw[:4]+u(4)+raw[8:20+n*8]+u(len(data))+bytes(data)+bytes(24)
+ check(store_rows(result)==rows,'replacement package-store rows differ')
+ return result
+
+def inject_replacements(toc,chunks,store_id,replacements,destination):
+ """Patch already-cooked actor chunks and dependency rows into one IoStore.
+
+ ``replacements`` maps package path to ``(serialized_uasset, import_paths)``.
+ Use ``None`` for import_paths only in a readback-only package probe; production
+ replacements must supply the full ordered dependency list.
+ Every target package must already have been cooked into ``chunks`` by the
+ worker. This function does not add assets, locate game files, or write into a
+ game directory. It rebuilds only the output container and verifies readback.
+ """
+ check(store_id in chunks,'missing global package-store chunk')
+ working=dict(chunks);updates={}
+ for package,(payload,imports) in replacements.items():
+  key=package_uid(package)
+  check(key in working,'replacement package was not cooked '+package)
+  check(isinstance(payload,(bytes,bytearray)) and payload,'empty replacement package '+package)
+  working[key]=bytes(payload)
+  if imports is not None:updates[package]=list(imports)
+ if updates:working[store_id]=replace_store_dependencies(working[store_id],updates)
+ destination=Path(destination)
+ put_container(toc,working,destination)
+ parsed,back=read(destination)
+ check(parsed.version==7 and back==working,'IoStore replacement readback differs')
+ rows=store_rows(back[store_id])
+ for package,(_,imports) in replacements.items():
+  check(back[package_uid(package)]==bytes(replacements[package][0]),'actor payload readback differs '+package)
+  if imports is not None:check(rows[id64(package)]==[id64(x) for x in imports],'actor import order readback differs '+package)
+ return parsed,back
+
 def finalize_store(raw):
  """Finalize a rebuilt SP v4 header before calculating TOC lengths and hashes."""
  rows=store_rows(raw)

@@ -27,7 +27,11 @@ def save(obj):
     require(assets.save_loaded_asset(obj,False),"cannot save "+obj.get_name())
 def import_mesh():
     pkg=plan['package']
-    require(pkg.startswith('/Game/ArtRes/CharRes/Hero/'+plan['character']+'/'),'bad package')
+    if plan.get('variant',{}).get('mode')=='RETARGET':
+        parts=pkg.split('/')
+        require(pkg.startswith('/Game/ArtRes/CharRes/') and len(parts)>=7 and parts[4] in ('Hero','Boss','NPC'),'bad retarget package')
+    else:
+        require(pkg.startswith('/Game/ArtRes/CharRes/Hero/'+plan['character']+'/'),'bad package')
     name=pkg.rsplit('/',1)[-1]
     require(plan['object']==name,'invalid object name')
     mesh=get(pkg)
@@ -147,6 +151,40 @@ def main():
         if resident:log('NeverStream ON '+spec['package'])
         require(tex.get_editor_property('srgb')==spec['srgb'] and tex.get_editor_property('compression_settings')==compression,'Texture import settings mismatch '+leaf)
         save(tex);result['textures'].append(dict(path=tex.get_path_name(),compression=str(compression),srgb=spec['srgb'],never_stream=resident))
+    # Reserve export paths in the cooked store. The worker replaces each marker
+    # and its package-store dependencies with the patched native asset before
+    # finalizing the container.
+    for path in plan.get('avatar_packages',()):
+        require(path.startswith('/Game/LogicRes/Configs/SPCharacterDataDriven/InstanceCharacterData/') and
+                path.rsplit('/',1)[1].startswith('CDA_PawnAvatar_'),'invalid visibility source '+path)
+        marker=new(path,u.MaterialInstanceConstant,u.MaterialInstanceConstantFactoryNew())
+        u.MaterialEditingLibrary.set_material_instance_parent(marker,u.load_asset('/Engine/EngineMaterials/DefaultMaterial'))
+        save(marker)
+    for path in plan.get('plot_packages',()):
+        require(path.startswith('/Game/LogicRes/DevelopGame/Plot/AvatarMeshAsset') and
+                path.rsplit('/',1)[1].startswith('PDA_'),'invalid actor route '+path)
+        marker=new(path,u.MaterialInstanceConstant,u.MaterialInstanceConstantFactoryNew())
+        u.MaterialEditingLibrary.set_material_instance_parent(marker,u.load_asset('/Engine/EngineMaterials/DefaultMaterial'))
+        save(marker)
+    for path in plan.get('charshow_bp_packages',()):
+        require(path.startswith('/Game/ArtRes/LevelSequenceRes/CharShow/BP_CharShow/') and
+                'charshow' in path.rsplit('/',1)[1].lower(),'invalid charshow bp '+path)
+        marker=new(path,u.MaterialInstanceConstant,u.MaterialInstanceConstantFactoryNew())
+        u.MaterialEditingLibrary.set_material_instance_parent(marker,u.load_asset('/Engine/EngineMaterials/DefaultMaterial'))
+        save(marker)
+    for path in plan.get('charshow_map_packages',()):
+        require(path.startswith('/Game/ArtRes/LevelSequenceRes/CharShow/') and
+                path.rsplit('/',1)[1].startswith('CharShow_'),'invalid charshow map '+path)
+        umap_file=root/'Content'/(path[6:]+'.umap')
+        if not umap_file.is_file():
+            folder,leaf=path.rsplit('/',1)
+            world=get(path) or tools.create_asset(leaf,folder,u.World,u.WorldFactory())
+            if world:
+                save(world)
+            if not umap_file.is_file():
+                sub=u.get_editor_subsystem(u.LevelEditorSubsystem)
+                require(sub and sub.new_level(path),'cannot create charshow map '+path)
+        require(umap_file.is_file(),'charshow umap missing on disk '+path)
     result['pass']=True
 try:
     main()

@@ -239,7 +239,7 @@ def job_control_groups(plans):
     """Each independent mesh owns its keys. A shared State host counts only once."""
     groups={};owner={};panel=None
     for p in plans:
-        if not p['controls'] or p.get('reuse_host'):continue
+        if not p['controls'] or p.get('reuse_host') or p.get('variant',{}).get('mode')=='RETARGET':continue
         mesh=p['object']
         if panel is None:panel=p['panel_key']
         require(panel==p['panel_key'],'同一角色的部件蓝图需使用相同面板键 '+panel)

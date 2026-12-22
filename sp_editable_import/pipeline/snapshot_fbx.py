@@ -69,7 +69,12 @@ def export():
             bpy.ops.object.mode_set(mode='OBJECT')
             bpy.context.view_layer.objects.active=obj
         bpy.context.view_layer.update()
-    if len(rig.data.bones)!=plan['bone_count']:
+    expected_bones=(
+        int(plan['variant']['source_bone_count'])
+        if plan.get('variant',{}).get('mode')=='RETARGET'
+        else int(plan['bone_count'])
+    )
+    if len(rig.data.bones)!=expected_bones:
         raise ValueError('物理骨快照与导出计划不一致')
     bake_snapshot_mix(obj)
     obj.data.update()
@@ -85,10 +90,16 @@ def export():
             lookup[index]=i
     face_indices=np.array([lookup[f.material_index] for f in mesh.polygons],dtype=np.int32)
     if plan.get('variant'):
-        from map_variant import build_variant
-        face_indices,report,native_indices=build_variant(obj,plan,face_indices)
-        mesh=obj.data
-        weights_report['mapped']=apply_snapshot_weights(obj,native_indices=native_indices)
+        if plan['variant'].get('mode')=='RETARGET':
+            from variant_retarget import apply_retarget_to_snapshot
+            face_indices,report=apply_retarget_to_snapshot(obj,rig,plan,face_indices)
+            mesh=obj.data
+            weights_report['mapped']=apply_snapshot_weights(obj)
+        else:
+            from map_variant import build_variant
+            face_indices,report,native_indices=build_variant(obj,plan,face_indices)
+            mesh=obj.data
+            weights_report['mapped']=apply_snapshot_weights(obj,native_indices=native_indices)
         (out/'mapped.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
         for slot,n in zip(plan['slots'],report['triangles']):
             slot.update(tris=n or 1,placeholder=not n)
