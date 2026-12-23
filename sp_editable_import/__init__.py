@@ -3,7 +3,7 @@
 from pathlib import Path
 import bpy,json,re
 from bpy.props import StringProperty,BoolProperty,EnumProperty,CollectionProperty
-from . import bridge,graph,build,delivery,physics_ui
+from . import bridge,graph,build,delivery,physics_ui,morph_ui
 from .states import draw_state,SP_OT_view
 
 class SPFile(bpy.types.PropertyGroup):
@@ -207,10 +207,12 @@ def register():
     for cls in CLASSES:bpy.utils.register_class(cls)
     for k,v in PROPS.items():setattr(bpy.types.Scene,k,v)
     physics_ui.register()
+    morph_ui.register()
     bpy.types.TOPBAR_MT_file_import.append(menu);bpy.types.NODE_HT_header.append(graph.header);bpy.types.NODE_MT_add.append(graph.menu)
     if not bpy.app.background:bpy.app.timers.register(graph.refresh,first_interval=.75,persistent=True)
 
 def unregister():
+    morph_ui.unregister()
     physics_ui.unregister()
     for f in (graph.refresh,build.redraw):
         if bpy.app.timers.is_registered(f):bpy.app.timers.unregister(f)

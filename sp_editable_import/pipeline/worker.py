@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Isolated Blender FBX -> UE 5.4 -> versioned SP IoStore. Never stages into the game."""
 from pathlib import Path
-import os,sys,json,shutil,subprocess,tempfile,traceback,zipfile,hashlib,re
+import os,sys,json,shutil,subprocess,tempfile,traceback,zipfile,hashlib,re,copy
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 sys.path.insert(1,str(HERE.parent))
@@ -59,8 +59,15 @@ def calls(raw,path):
 def dynamics(plan):
     return any(c['enabled'] for c in plan.get('physics_chains',()))
 
+def has_panel(plan):
+    return bool(plan['controls'] or plan.get('morphs'))
+
 def host_required(plan):
-    return (bool(plan['controls']) and not plan.get('passive_palette')) or dynamics(plan) or bool(visibility_sync(plan))
+    return (has_panel(plan) and not plan.get('passive_palette')) or dynamics(plan) or bool(visibility_sync(plan))
+
+def _needs_cold_start_follower(plan,follow_packages,has_store,redirect_follower_cands):
+    return bool((plan.get('morphs') or plan.get('controls') or plan.get('plot_packages'))
+                and not follow_packages and has_store and redirect_follower_cands)
 
 def verify(a,p):
     info=decode(a);boundary=preflight(a,info);first=info['first'];slots=p['slots']
@@ -68,7 +75,8 @@ def verify(a,p):
     p.setdefault('weight_report',{})['cooked']=skin
     require(skin['min_sum']==skin['expected_sum']==skin['max_sum'],
             f"{p['object']} 成品权重和应为 {skin['expected_sum']}，实际范围 {skin['min_sum']}–{skin['max_sum']}")
-    require(info['bones']==p['bone_count'] and first['uv']==p['uv_count'] and info['n']==len(p['screens']),'骨骼、UV 或 LOD 数量不符')
+    expected_bones=p['bone_count']+int(p.get('morph_bone_count',0))
+    require(info['bones']==expected_bones and first['uv']==p['uv_count'] and info['n']==len(p['screens']),'骨骼、UV 或 LOD 数量不符')
     require([x[0] for x in info['slots']]==[s['slot'] for s in slots],'原始材质槽顺序不符')
     require([s['mat'] for s in first['sections']]==list(range(len(slots))),'材质槽与实际渲染分段不一致')
     require([s['triangles'] for s in first['sections']]==[s['tris'] for s in slots],'UE 删除了必要三角面或重排了分段')
@@ -96,10 +104,19 @@ def verify(a,p):
     direct=[dict(slot=s['slot'],triangles=sec['triangles'],parts=s['direct']) for s,sec in zip(slots,first['sections']) if s.get('direct')]
     extra={}
     if p.get('accessory_profile'):extra['accessory']=render
+    if p.get('morphs'):
+        require(all(m.get('bones') for m in p['morphs']),'形态计划缺少骨骼驱动记录')
+        extra['morphs']=p['morphs']
+        extra['morph_bones']=p.get('morph_bones_report',{})
+        extra['morph_runtime']=p.get('morph_runtime',{})
     if p.get('native_bones'):
         from physics_check import verify_physics_mesh
-        extra['physics']=verify_physics_mesh(a,p,info)
-    return dict(**extra,hair=hair,direct=direct,section_triangles=[s['triangles'] for s in first['sections']],package=p['package'],bones=info['bones'],slots=info['slots'],uv=first['uv'],triangles=first['triangles'],vertices=first['vertices'],lods=info['n'],lod_hash=first['sha256'],boundary=boundary,mapping=p.get('mapping'),weights=p['weight_report'],controls=p['controls'],passive_palette=bool(p.get('passive_palette')),post_process=post,panel=p.get('widget_namespace',p['namespace']) if p['controls'] else None,peers=p.get('peer_meshes',[]),placeholders=[s['slot'] for s in slots if s['placeholder']])
+        phys_plan=p
+        if p.get('morph_bone_count'):
+            mb_pairs=[[b['bone'],b['parent']] for m in p.get('morphs',()) for b in m.get('bones',())]
+            phys_plan={**p,'native_bones':list(p['native_bones'])+mb_pairs}
+        extra['physics']=verify_physics_mesh(a,phys_plan,info)
+    return dict(**extra,hair=hair,direct=direct,section_triangles=[s['triangles'] for s in first['sections']],package=p['package'],bones=info['bones'],slots=info['slots'],uv=first['uv'],triangles=first['triangles'],vertices=first['vertices'],lods=info['n'],lod_hash=first['sha256'],boundary=boundary,mapping=p.get('mapping'),weights=p['weight_report'],controls=p['controls'],passive_palette=bool(p.get('passive_palette')),post_process=post,panel=p.get('widget_namespace',p['namespace']) if has_panel(p) else None,peers=p.get('peer_meshes',[]),placeholders=[s['slot'] for s in slots if s['placeholder']])
 
 def regular_path(path):
     """Only remove one StateNN segment from the leaf. Keep folder and part intact."""
@@ -181,7 +198,7 @@ def run():
         require(checked==standalone,'独立贴图清单已变化，请重新选择')
     elif any(p['textures'] for p in plans):
         assign_streaming(plans)
-    job_control_groups(plans)
+    job_control_groups([p for p in plans if not (p.get('variant',{}).get('mode')=='AUTO' and p.get('morphs'))])
     extra=extra_textures(plans) if any(p.get('passive_palette') for p in plans) else set()
     if 'aux_textures' in job:
         require(sorted(extra)==job['aux_textures'],'附加贴图所属材质已改变，请重新检查')
@@ -231,7 +248,7 @@ def run():
                 if store is not None:
                     pda_pkgs=[pkg for pkg in store.list_packages('/Game/LogicRes/DevelopGame/Plot/AvatarMeshAsset')
                               if pkg.rsplit('/',1)[-1].startswith('PDA_')]
-                    needles=[x['object'].encode('ascii') for x in bodies if host_required(x) and x['post']]
+                    needles=[x['object'].encode('ascii') for x in bodies if host_required(x) and (x.get('post') or x.get('variant',{}).get('mode')=='RETARGET')]
                     for pda_pkg in pda_pkgs:
                         blob=store.read_package(pda_pkg)
                         if blob and any(n in blob for n in needles):
@@ -282,6 +299,27 @@ def run():
             res=json.loads((project/'result.json').read_text(encoding='utf8'))
             require(res.get('pass') and len(res['textures'])==len(textures),'UE 贴图导入检查未通过')
             save(LOG/'import.json',res)
+        def propagate_morph_bones(src_plan):
+            if not src_plan.get('morphs') or not any(m.get('bones') for m in src_plan['morphs']):
+                return
+            src_by_name={m['name']:m for m in src_plan['morphs']}
+            for other_plan in plans:
+                for route in other_plan.get('routes',()):
+                    if src_plan['package'] not in route.get('peers',()):
+                        continue
+                    if route.get('morphs'):
+                        updated_morphs=[]
+                        for rm in route['morphs']:
+                            sm=src_by_name.get(rm['name'])
+                            if sm and sm.get('bones'):
+                                updated_morphs.append(copy.deepcopy(sm))
+                            else:
+                                updated_morphs.append(rm)
+                        route['morphs']=updated_morphs
+                    else:
+                        route['morphs']=copy.deepcopy(src_plan['morphs'])
+
+        pass1_ctx=[]
         for i,p in enumerate(plans):
             model_path=Path(p['root'])/p['character_path']
             if p.get('variant',{}).get('mode')=='RETARGET':
@@ -317,10 +355,11 @@ def run():
                     msg='缺少对应的编队显示配置，未补齐编队显隐名单'
                     avatar_warnings[p['package']]=msg
                     warn(p['object']+' · '+msg)
-            if body and host_required(p) and p.get('post'):
+            if body and host_required(p) and (p.get('post') or p.get('variant',{}).get('mode')=='RETARGET'):
                 from plot_routes import classify_actor,redirect_actor,check_follower_route
                 from follow_mesh import inspect_follower
                 local_actors=set()
+                redirect_follower_cands=[]
                 def register_plot_actor(raw,explicit_follower=None,*,source_package=None):
                     info=classify_actor(raw,p['package'],p['post'])
                     if not info:return False
@@ -363,12 +402,25 @@ def run():
                             chosen=checked_pkg
                             break
                         if not chosen:warn(actor_pkg+' · 没有可用的独立跟随挂件，保留剧情原设置')
-                        plot_preserved[actor_pkg]=dict(
+                        redirected_for_morphs=False
+                        if info['kind']=='dealer_follow' and not explicit_follower and p.get('morphs'):
+                            host=p['namespace']+'/ABP_CloakHost'
+                            redirected,imports=redirect_actor(raw,p['package'],p['post'],host)
+                            prior=actors.get(actor_pkg)
+                            require(prior is None or prior==(redirected,imports),'同一剧情演员匹配到不同的角色面板 '+actor_pkg)
+                            actors[actor_pkg]=(redirected,imports)
+                            if actor_pkg not in p['plot_packages']:p['plot_packages'].append(actor_pkg)
+                            redirected_for_morphs=True
+                        rec=dict(
                             kind=info['kind'],follower=chosen,
                             candidates=list(info.get('follower_candidates',())),
                             has_part_config=bool(info.get('has_part_config')),
                         )
-                        print(p['object'],'保留原牌桌/跟随剧情演员',actor_pkg,'-> 启动件:',chosen,flush=True)
+                        if redirected_for_morphs:
+                            rec['redirected_for_morphs']=True
+                        plot_preserved[actor_pkg]=rec
+                        print(p['object'],'保留原牌桌/跟随剧情演员',actor_pkg,'-> 启动件:',chosen,
+                              '(含形态骨接管)' if redirected_for_morphs else '',flush=True)
                         return True
                     host=p['namespace']+'/ABP_CloakHost'
                     redirected,imports=redirect_actor(raw,p['package'],p['post'],host)
@@ -376,6 +428,8 @@ def run():
                     require(prior is None or prior==(redirected,imports),'同一剧情演员匹配到不同的角色面板 '+actor_pkg)
                     actors[actor_pkg]=(redirected,imports)
                     if actor_pkg not in p['plot_packages']:p['plot_packages'].append(actor_pkg)
+                    for cand_pkg in info.get('follower_candidates',()):
+                        redirect_follower_cands.append((cand_pkg,raw))
                     return True
                 if p.get('plot_sources'):
                     for item in p['plot_sources']:
@@ -400,6 +454,37 @@ def run():
                             register_plot_actor(raw,source_package=pda_pkg)
                 elif not local_actors:
                     warn(p['object']+' · 未找到剧情源，未修改剧情路由')
+                if _needs_cold_start_follower(p,p['follow_packages'],store is not None,redirect_follower_cands):
+                    # Cold-start safety net: pick one clean co-skeleton follower (Hat > Hair) without existing PABP
+                    # so ABP_SPFollowEntry can bootstrap WBP_Cloak even when Body starts with PP disabled.
+                    ranked=[];seen_cand=set()
+                    for idx_c,(cand_pkg,actor_raw) in enumerate(redirect_follower_cands):
+                        if cand_pkg.casefold() in seen_cand or cand_pkg.casefold() in plan_mesh_packages:continue
+                        seen_cand.add(cand_pkg.casefold())
+                        low_leaf=cand_pkg.rsplit('/',1)[-1].lower()
+                        prio=0 if 'hat' in low_leaf else (1 if 'hair' in low_leaf else 2)
+                        ranked.append((prio,idx_c,cand_pkg,actor_raw))
+                    ranked.sort(key=lambda item:(item[0],item[1]))
+                    for _,_,cand_pkg,actor_raw in ranked:
+                        fraw=store.read_package(cand_pkg)
+                        if not fraw:continue
+                        try:
+                            checked_pkg=valid_pkg(inspect_follower(fraw,p['skeleton']))
+                            if checked_pkg.casefold() in plan_mesh_packages:continue
+                            if checked_pkg!=cand_pkg:continue
+                            if checked_pkg.casefold() in follow_owners and follow_owners[checked_pkg.casefold()]!=p['namespace']:
+                                continue
+                            check_follower_route(actor_raw,p['package'],p['post'],checked_pkg)
+                        except ValueError:
+                            continue
+                        prior_f=followers.get(checked_pkg)
+                        require(prior_f is None or prior_f==(fraw,p['skeleton']),'同一跟随启动件匹配到不同骨架 '+checked_pkg)
+                        followers[checked_pkg]=(fraw,p['skeleton'])
+                        if not prior_f:
+                            follow_owners[checked_pkg.casefold()]=p['namespace']
+                            p['follow_packages'].append(checked_pkg)
+                        print(p['object'],'冷启动共骨架跟随保护',checked_pkg,flush=True)
+                        break
                 if p['plot_packages']:
                     print(p['object'],'接管显式后处理的剧情演员',len(p['plot_packages']),flush=True)
                 if p['follow_packages']:
@@ -411,8 +496,9 @@ def run():
                         valid_pkg(bp_pkg)
                         charshow_bps[bp_pkg]=charshow_patch.merge_charshow_patches(
                             charshow_bps.get(bp_pkg),(bp_payload,bp_imports,bp_report))
-                        if bp_pkg not in p['charshow_bp_packages']:p['charshow_bp_packages'].append(bp_pkg)
-                        print('CharShow BP 解禁后处理',bp_pkg,len(bp_report['patched_exports']),flush=True)
+                        target_list=p['charshow_map_packages'] if bp_report.get('is_umap') else p['charshow_bp_packages']
+                        if bp_pkg not in target_list:target_list.append(bp_pkg)
+                        print('后处理解禁'+(' (Map)' if bp_report.get('is_umap') else ' (BP)'),bp_pkg,len(bp_report['patched_exports']),flush=True)
                 map_hit=charshow_patch.patch_charshow_map(p,store=store)
                 if map_hit is not None:
                     map_pkg,map_payload,map_imports,map_report=map_hit
@@ -450,6 +536,18 @@ def run():
                 original=replacement_source(p,exported)
                 weights=original['weight_report'].copy()
                 asset=Path(original['fbx'])
+                if original.get('morph_bone_count'):
+                    p['morph_bone_count']=original['morph_bone_count']
+                    p['morph_bones_report']=original.get('morph_bones_report',{})
+                    orig_by_name={m['name']:m for m in original.get('morphs',())}
+                    for m in p.get('morphs',()):
+                        src_m=orig_by_name.get(m['name'])
+                        if src_m and src_m.get('bones'):
+                            m['bones']=copy.deepcopy(src_m['bones'])
+                            m['bone_mode']=src_m.get('bone_mode','')
+                            m['max_error_mm']=src_m.get('max_error_mm',0.0)
+                            m['mean_error_mm']=src_m.get('mean_error_mm',0.0)
+                    propagate_morph_bones(p)
                 mapping=dict(**p['variant'],source_package=original['package'],native_faces=0,
                              triangles=[s['tris'] for s in p['slots']],fbx_sha256=digest(asset))
                 p['mapping']=mapping;save(LOG/f'mapping{i}.json',mapping)
@@ -463,6 +561,22 @@ def run():
                 weights=json.loads((part/'weights.json').read_text(encoding='utf8'))
                 r=weights['source']
                 print(f"{p['object']} · 权重归一 {r['normalized']} · 忽略低于 0.02 的权重 {r['filtered_influences']} 项 · 沿面插值 {r['interpolated']} · 同网格就近借用 {r['nearest']}",flush=True)
+                mb_file=part/'morph_bones.json'
+                if mb_file.is_file():
+                    mb=json.loads(mb_file.read_text(encoding='utf8'))
+                    save(LOG/f'morph_bones{i}.json',mb)
+                    by_name={row['name']:row for row in mb['morphs']}
+                    for m in p.get('morphs',()):
+                        row=by_name.get(m['name'])
+                        require(row is not None and row.get('bones'),'缺少辅助形态骨编码 '+m['name'])
+                        m['bones']=row['bones']
+                        m['bone_mode']=row.get('mode','')
+                        m['max_error_mm']=row['max_error_mm']
+                        m['mean_error_mm']=row['mean_error_mm']
+                    p['morph_bone_count']=int(mb['stats']['total_bones_added'])
+                    p['morph_bones_report']=mb['stats']
+                    propagate_morph_bones(p)
+                    print(f"{p['object']} · 辅助形态骨 {p['morph_bone_count']} 根 · 最大权重数 {mb['stats']['max_influences']} · 平均误差 {mb['stats']['mean_error_mm']} mm",flush=True)
                 if p.get('variant'):
                     mapping=json.loads((part/'mapped.json').read_text(encoding='utf8'))
                     require(len(mapping['triangles'])==len(p['slots']),'变体槽数不符')
@@ -480,6 +594,10 @@ def run():
                 destination=OUT/fbx.name
                 if destination.exists():destination=OUT/(str(i)+'_'+fbx.name)
                 shutil.copyfile(fbx,destination)
+            pass1_ctx.append((part,layout))
+
+        for i,p in enumerate(plans):
+            part,layout=pass1_ctx[i]
             new=stage_images(part,layout,p['textures'])
             new.extend(stage_background(p,part))
             p['textures']=new
@@ -491,10 +609,10 @@ def run():
             packages.append(p['package'])
             if p.get('passive_palette'):
                 require(job.get('hair_mode') in ('ORIGINAL','SEPARATE') and p.get('hair_profile') and not dynamics(p) and not p['post']
-                        and p.get('reuse_widget') and p['controls'] and all(c.get('kind')=='texture' for c in p['controls'])
+                        and p.get('reuse_widget') and p['controls'] and not p.get('morphs') and all(c.get('kind')=='texture' for c in p['controls'])
                         and any(route.get('passive_palette') and p['package'] in route['peers'] for route in p['routes']),
                         '头发配色的面板所属网格不匹配')
-                drivers=[a for a in plans[:i] if a['namespace']==p['widget_namespace'] and a['controls']
+                drivers=[a for a in plans[:i] if a['namespace']==p['widget_namespace'] and has_panel(a)
                          and not a.get('reuse_widget') and a.get('routes')==p['routes'] and is_body_plan(a)]
                 require(len(drivers)==1 and p['widget_namespace']+'/WBP_Cloak' in packages,'缺少身体面板')
                 if job['verify_panel']:
@@ -509,7 +627,7 @@ def run():
                                 '身体面板没有正确切换或恢复头发配色')
                 continue
             if host_required(p):
-                status('生成纯显隐跟随动画蓝图' if sync and not p['controls'] and not dynamics(p) else
+                status('生成纯显隐跟随动画蓝图' if sync and not has_panel(p) and not dynamics(p) else
                        '生成 UE 物理骨动画蓝图' if dynamics(p) else '生成按键、双列控件和动画蓝图')
                 ue(['-run=SPPanel','-NoShaderCompile'],'panel'+str(i))
                 if sync:
@@ -537,13 +655,13 @@ def run():
                     pairs=sum(len(c.get('spheres',()))*len(c['bones']) for c in p['physics_chains'] if c['enabled'])
                     if pairs:
                         require('SP_CONTACT verified pairs='+str(pairs) in (LOG/f'physics{i}.log').read_text(encoding='utf8',errors='replace'),'碰撞球与物理骨绑定检查不完整')
-                if not p['controls']:
+                if not has_panel(p):
                     if dynamics(p):
                         require('SP_MOTION_SILENT DONE' in (LOG/f'physics{i}.log').read_text(encoding='utf8',errors='replace'),
                                 '无开关版预览物理恢复验证未通过')
                     packages.extend(p['namespace']+'/'+n for n in ('ABP_CloakHost','WBP_SPMotion'))
                     continue
-                if job['verify_panel']:
+                if job['verify_panel'] and p['controls']:
                     status('在 UE 测试场景中验证各开关')
                     preview=['-CheckPreviewMotion'] if dynamics(p) and os.environ.get('SPFORGE_QA_MOTION')=='1' else []
                     ue(['-run=SPCheck','-NoShaderCompile',*preview],'check'+str(i))
@@ -553,6 +671,17 @@ def run():
                         ue(['-run=SPCheck','-ReadBack','-NoShaderCompile'],'cold'+str(i))
                         cold=(LOG/f'cold{i}.log').read_text(encoding='utf8',errors='replace')
                         require('SP_VERIFY COLD DONE' in cold and 'SP_VERIFY DONE' in cold,'第二次启动未恢复面板位置或部件状态')
+                if job['verify_panel'] and p.get('morphs'):
+                    status('在 UE 内检查骨骼形态键、动画和读档')
+                    p['morph_runtime']={}
+                    for reload in (False,True):
+                        label=('morph_read' if reload else 'morph_start')+str(i)
+                        ue(['-run=SPCheck','-CheckMorphs','-NoShaderCompile']+(['-ReadBack'] if reload else []),label)
+                        log=(LOG/(label+'.log')).read_text(encoding='utf8',errors='replace')
+                        summary=re.search(r'SP_VERIFY MORPH DONE targets=(\d+) groups=(\d+)',log)
+                        require(summary and int(summary.group(1))==len(p['morphs']) and 'SP_VERIFY DONE' in log
+                                and (not reload or 'SP_VERIFY COLD DONE' in log),'形态控制验证未完成 '+label)
+                        p['morph_runtime'][label]=dict(targets=int(summary.group(1)),groups=int(summary.group(2)))
                 if job['verify_panel'] and p.get('follow_packages'):
                     status('在 UE 内验证共骨架跟随启动件')
                     ue(['-run=SPCheck','-FollowTest','-NoShaderCompile'],'follow'+str(i))
@@ -593,7 +722,7 @@ def run():
             suffix='' if not seq else str(seq)
             status(f'构建容器 {container}')
             for pkg in assets:
-                main_ext='.umap' if pkg in charshow_maps else '.uasset'
+                main_ext='.umap' if (pkg in charshow_maps or (pkg in charshow_bps and charshow_bps[pkg][2].get('is_umap'))) else '.uasset'
                 rel='SilverPalace/Content/'+pkg[6:]+main_ext;f=cooked/rel
                 require(f.is_file() and f.with_suffix('.uexp').is_file(),'缺少烘焙目标 '+rel)
                 for ext in [main_ext,'.ubulk','.uptnl']:
@@ -713,6 +842,9 @@ def run():
                 require(calls(host_blob,'SkinnedMeshComponent/IsMaterialSectionShown') and
                         calls(host_blob,'SkinnedMeshComponent/ShowMaterialSection'),
                         '成品动画蓝图缺少显隐同步调用')
+            if p.get('morphs') and any(m.get('bones') for m in p['morphs']):
+                _,anim_names,_,_,_=getbody(back[uid(host)])
+                require('AnimNode_ModifyBone' in anim_names,'动画蓝图缺少辅助形态骨驱动节点')
             if dynamics(p):
                 _,anim_names,_,_,_=getbody(back[uid(host)])
                 require('AnimNode_AnimDynamics' in anim_names,'动画蓝图缺少 UE 物理节点')
@@ -722,16 +854,16 @@ def run():
                     if chain['enabled']:
                         require(all(re.sub(r'_(0|[1-9][0-9]*)$','',n) in anim_names or n in anim_names for n in chain['bones']),'成品动画中物理骨名不完整')
                 if not p.get('reuse_widget'):
-                    target=(p.get('widget_namespace',p['namespace'])+'/WBP_Cloak' if p['controls']
+                    target=(p.get('widget_namespace',p['namespace'])+'/WBP_Cloak' if has_panel(p)
                             else p['namespace']+'/WBP_SPMotion')
                     observer=back[uid(target)]
                     require(calls(observer,'SkeletalMeshComponent/SetDisablePostProcessBlueprint')
                             and all(x in observer for x in (b'SPInspectMotion',b'SPPreviousMotion')),
                             '成品缺少预览物理恢复逻辑')
-            if not p['controls'] and not dynamics(p):
+            if not has_panel(p) and not dynamics(p):
                 require(bool(visibility_sync(p)) and id64(p['namespace']+'/WBP_Cloak') not in rows,
                         '纯显隐跟随器意外缺少映射或包含面板')
-            if not p['controls']:
+            if not has_panel(p):
                 helper=p['namespace']+'/WBP_SPMotion'
                 require(not rows[id64(helper)] and (helper+'.WBP_SPMotion_C').encode() in back[uid(host)],
                         '无开关版预览观察器软引用或依赖异常')

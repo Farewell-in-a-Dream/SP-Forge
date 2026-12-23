@@ -38,6 +38,34 @@ struct FSPControl {
     TArray<int32> Slots;
     FName Button, Request, Status, Held, Hidden, SaveField;
 };
+struct FSPMorphBone {
+    FName Bone, Parent;
+    FVector ComponentDelta = FVector::ZeroVector;
+};
+struct FSPMorphTest {
+    FName State;
+    int32 Choice = INDEX_NONE;
+};
+struct FSPMorph {
+    FString Name, SourceObject, SourceKey, Label, Mode, Group, GroupMode;
+    int32 Route = INDEX_NONE, ControlGroup = INDEX_NONE, Order = 0, Count = 1, VertexCount = 0, DeltaCount = 0;
+    float Default = 0.f, Speed = 0.75f;
+    bool Playing = false, Invert = false, ConditionInvert = false;
+    FName ValueState, SpeedState, PlayingState, DirectionState, EvalState;
+    TArray<FSPMorphBone> Bones;
+    TArray<FSPMorphTest> ConditionTests, FollowTests;
+};
+struct FSPMorphControl {
+    FString Key, Label, Mode;
+    TArray<int32> Members;
+    FName ValueState, SpeedState, PlayingState, DirectionState;
+    FName SliderWidget, PlayButton, LabelWidget, Status, ValueSave, SpeedSave, PlayingSave;
+    FName Track() const { return FName(*(SliderWidget.ToString() + TEXT("_Track"))); }
+    FName Holding() const { return FName(*(SliderWidget.ToString() + TEXT("_Holding"))); }
+    FName Sample() const { return FName(*(SliderWidget.ToString() + TEXT("_Sample"))); }
+    float Default = 0.f, Speed = 0.75f;
+    bool Playing = false;
+};
 inline FName SPMask(int Slot){return FName(*FString::Printf(TEXT("bSPSectionHidden_%d"),Slot));}
 inline FName SPPeer(int Route){return FName(*FString::Printf(TEXT("SPIncomingMesh_%d"),Route));}
 struct FSPRoute {
@@ -51,6 +79,9 @@ struct FSPRoute {
     TMap<int32,int32> VisibilityFollowers;
     // A slot is hidden if any test fails. INDEX_NONE is a plain boolean toggle.
     TMap<int32,TArray<TPair<FName,int32>>> Visibility;
+    // Control state variables referenced by local morph FOLLOW / condition tests.
+    // Value is true for int outfit selectors (SPOutfit_*) and false for bool toggles (bSPHidden_*).
+    TMap<FName,bool> MorphControlStates;
     FString ReferenceSlotName;
     int32 LODs=0,Original=0,Native=0,ReferenceSlotIndex=INDEX_NONE,First=INDEX_NONE;
 };
@@ -92,9 +123,13 @@ struct FSPSettings {
     TArray<FString> Peers,SlotNames;
     bool ReuseHost=false;
     TArray<FSPControl> Controls, Bindings;
+    TArray<FSPMorph> Morphs;
+    TArray<FSPMorphControl> MorphControls;
     TArray<TPair<int32,int32>> Mirrors;
     int32 LODs=0;
     bool HasControls() const {return !Controls.IsEmpty();}
+    bool HasMorphs() const {return !MorphControls.IsEmpty();}
+    bool HasPanel() const {return HasControls() || HasMorphs();}
     bool HasDynamics() const {return !Dynamics.IsEmpty();}
     bool HasVisibilityFollowers() const {
         return Routes.ContainsByPredicate([](const FSPRoute& R){return !R.VisibilityFollowers.IsEmpty();});
@@ -105,9 +140,14 @@ struct FSPSettings {
     FString Helper() const {return FPackageName::GetLongPackagePath(Widget)+TEXT("/WBP_SPDisk");}
     FString SaveSlot() const {return FString::Printf(TEXT("SPForge_v2_%08X%08X"),FCrc::StrCrc32(*(FPackageName::GetLongPackagePath(Widget)+TEXT("/ABP_CloakHost"))),FCrc::StrCrc32(*Widget));}
     bool Load(){
-        Controls.Reset();Bindings.Reset(); FString Raw; TSharedPtr<FJsonObject> Doc;
+        auto Fail=[](const TCHAR* Reason){
+            UE_LOG(LogTemp,Error,TEXT("SP_SETTINGS Load failed: %s"),Reason);
+            return false;
+        };
+        Controls.Reset();Bindings.Reset();Morphs.Reset();MorphControls.Reset(); FString Raw; TSharedPtr<FJsonObject> Doc;
         if(!FFileHelper::LoadFileToString(Raw,*(FPaths::ProjectDir()/TEXT("plan.json"))) ||
-           !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Raw),Doc)||!Doc.IsValid())return false;
+           !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Raw),Doc)||!Doc.IsValid())
+            return Fail(TEXT("unable to read or parse plan.json"));
         Mesh=Doc->GetStringField(TEXT("package")); Post=Doc->GetStringField(TEXT("post"));
         PanelKey=Doc->GetStringField(TEXT("panel_key")); Character=Doc->GetStringField(TEXT("character"));
         Host=Doc->GetStringField(TEXT("namespace"))+TEXT("/ABP_CloakHost");
@@ -117,7 +157,8 @@ struct FSPSettings {
         Background.Reset();
         FString Image;
         if(Doc->TryGetStringField(TEXT("panel_image"),Image)){
-            if(!Image.StartsWith(Base+TEXT("/T_SPPanel_"))||!FPackageName::IsValidLongPackageName(Image))return false;
+            if(!Image.StartsWith(Base+TEXT("/T_SPPanel_"))||!FPackageName::IsValidLongPackageName(Image))
+                return Fail(TEXT("invalid panel_image package path"));
             Background=Image+TEXT(".")+FPackageName::GetShortName(Image);
             ImageOpacity=FMath::Clamp(static_cast<float>(Doc->GetNumberField(TEXT("panel_opacity"))),0.f,1.f);
         }
@@ -129,7 +170,8 @@ struct FSPSettings {
             Followers.Add(Doc->GetStringField(TEXT("namespace"))+TEXT("/ABP_SPFollowEntry"));
         }
         for(const FString& Path:Followers){
-            if(!Path.StartsWith(TEXT("/Game/"))||!FPackageName::IsValidLongPackageName(Path))return false;
+            if(!Path.StartsWith(TEXT("/Game/"))||!FPackageName::IsValidLongPackageName(Path))
+                return Fail(TEXT("invalid follower package path"));
         }
         Dynamics.Reset();
         const TArray<TSharedPtr<FJsonValue>>* Chains=nullptr;
@@ -262,8 +304,8 @@ struct FSPSettings {
             if(Routes[J].SharedControlsRoute!=INDEX_NONE &&
                (!Routes.IsValidIndex(Routes[J].SharedControlsRoute) || Routes[J].SharedControlsRoute==J))return false;
         }
-        if(Local==INDEX_NONE)return false;
-        if(Routes[Local].HostClass.IsEmpty())return false;
+        if(Local==INDEX_NONE)return Fail(TEXT("local route not found"));
+        if(Routes[Local].HostClass.IsEmpty())return Fail(TEXT("local route has empty HostClass"));
         const auto& Here=Routes[Local];Peers=Here.Peers;SlotNames=Here.SlotNames;Mirrors=Here.Mirrors;LODs=Here.LODs;
         for(bool Color:{false,true})for(int32 J=0;J<Specs.Num();++J)for(const auto& Item:Specs[J]->GetArrayField(TEXT("controls"))){
             const auto& Row=Item->AsObject();FSPControl C;C.Route=J;
@@ -400,15 +442,150 @@ struct FSPSettings {
             }
         }
         for(const auto& R:Routes){
-            if(HasControls() && R.First==INDEX_NONE)return false;
-            for(const auto& Pair:R.Mirrors)if(!R.Visibility.Contains(Pair.Key))return false;
-            for(const auto& Pair:R.VisibilityFollowers)if(R.Visibility.Contains(Pair.Key))return false;
-            if(R.Visibility.Num()!=R.Mirrors.Num())return false;
+            if(HasControls() && R.First==INDEX_NONE)return Fail(TEXT("route missing first binding"));
+            for(const auto& Pair:R.Mirrors)if(!R.Visibility.Contains(Pair.Key))return Fail(TEXT("mirror target lacks visibility rule"));
+            for(const auto& Pair:R.VisibilityFollowers)if(R.Visibility.Contains(Pair.Key))return Fail(TEXT("visibility follower overlaps controlled slot"));
+            if(R.Visibility.Num()!=R.Mirrors.Num())return Fail(TEXT("route visibility rule count mismatch"));
         }
-        if(!HasControls() && (HasVisibilityFollowers() || HasDynamics())){
+        {
+            auto ParseTests=[&](const TSharedPtr<FJsonObject>& Row,const TCHAR* Key,FSPRoute& Route,TArray<FSPMorphTest>& Out){
+                if(!Row->HasField(Key))return true;
+                const TArray<TSharedPtr<FJsonValue>>* List=nullptr;
+                if(!Row->TryGetArrayField(Key,List))return Fail(TEXT("morph predicate tests must be an array"));
+                for(const auto& Item:*List){
+                    if(!Item.IsValid()||Item->Type!=EJson::Object)return Fail(TEXT("morph predicate test must be an object"));
+                    const auto& Obj=Item->AsObject();
+                    FString ControlKey;
+                    if(!Obj->TryGetStringField(TEXT("control_key"),ControlKey)||ControlKey.IsEmpty())
+                        return Fail(TEXT("morph predicate missing control_key"));
+                    const FSPControl* Ctrl=Controls.FindByPredicate([&](const FSPControl& C){
+                        return !C.Palette() && C.Key.Equals(ControlKey,ESearchCase::IgnoreCase);
+                    });
+                    if(!Ctrl){
+                        UE_LOG(LogTemp,Error,TEXT("SP_SETTINGS morph predicate unknown control_key=%s"),*ControlKey);
+                        return false;
+                    }
+                    double ChoiceVal=-1.;
+                    if(Obj->HasField(TEXT("choice")) && (!Obj->TryGetNumberField(TEXT("choice"),ChoiceVal)||
+                       !FMath::IsFinite(ChoiceVal)||FMath::FloorToDouble(ChoiceVal)!=ChoiceVal))
+                        return Fail(TEXT("morph predicate invalid choice"));
+                    const int32 Choice=static_cast<int32>(ChoiceVal);
+                    if(Ctrl->Outfit()){
+                        if(Choice<0||Choice>=Ctrl->Count())return Fail(TEXT("morph outfit predicate choice out of range"));
+                        Route.MorphControlStates.Add(Ctrl->Hidden,true);
+                        Out.Add({Ctrl->Hidden,Choice});
+                    }else{
+                        if(Choice!=INDEX_NONE)return Fail(TEXT("morph toggle predicate requires choice == -1"));
+                        Route.MorphControlStates.Add(Ctrl->Hidden,false);
+                        Out.Add({Ctrl->Hidden,INDEX_NONE});
+                    }
+                }
+                return true;
+            };
+            for(int32 J=0;J<Specs.Num();++J){
+                const TSharedPtr<FJsonObject>& MorphSource=(J==Local && Doc->HasField(TEXT("morphs")))?Doc:Specs[J];
+                const TArray<TSharedPtr<FJsonValue>>* MorphRows=nullptr;
+                if(!MorphSource->TryGetArrayField(TEXT("morphs"),MorphRows)||MorphRows->IsEmpty())continue;
+                TSet<FString> RouteNames;
+                for(int32 I=0;I<MorphRows->Num();++I){
+                    const auto& Value=(*MorphRows)[I];
+                    if(!Value.IsValid()||Value->Type!=EJson::Object)return Fail(TEXT("morph entry must be an object"));
+                    const auto& Row=Value->AsObject();
+                    FSPMorph& M=Morphs.AddDefaulted_GetRef();
+                    M.Route=J;M.Name=Row->GetStringField(TEXT("name"));
+                    M.SourceObject=Row->GetStringField(TEXT("source_object"));
+                    M.SourceKey=Row->GetStringField(TEXT("source_key"));
+                    M.Label=Row->GetStringField(TEXT("label"));
+                    M.Mode=Row->GetStringField(TEXT("mode"));
+                    Row->TryGetStringField(TEXT("group"),M.Group);
+                    Row->TryGetStringField(TEXT("group_mode"),M.GroupMode);
+                    if(M.Name.IsEmpty()||M.SourceObject.IsEmpty()||M.SourceKey.IsEmpty()||M.Label.IsEmpty()||RouteNames.Contains(M.Name))
+                        return Fail(TEXT("invalid or duplicate morph metadata"));
+                    RouteNames.Add(M.Name);
+                    const double DefaultValue=Row->GetNumberField(TEXT("default")),SpeedValue=Row->GetNumberField(TEXT("speed"));
+                    if(!FMath::IsFinite(DefaultValue)||DefaultValue<0.||DefaultValue>1.||
+                       !FMath::IsFinite(SpeedValue)||SpeedValue<.1||SpeedValue>2.)
+                        return Fail(TEXT("morph default or speed out of range"));
+                    M.Default=static_cast<float>(DefaultValue);M.Speed=static_cast<float>(SpeedValue);
+                    if(!Row->TryGetBoolField(TEXT("playing"),M.Playing)||!Row->TryGetBoolField(TEXT("invert"),M.Invert))
+                        return Fail(TEXT("morph missing playing or invert flag"));
+                    M.ConditionInvert=false;Row->TryGetBoolField(TEXT("condition_invert"),M.ConditionInvert);
+                    M.VertexCount=Row->GetIntegerField(TEXT("vertex_count"));
+                    M.DeltaCount=Row->GetIntegerField(TEXT("delta_count"));
+                    if(M.VertexCount<=0||M.DeltaCount<=0)return Fail(TEXT("morph vertex/delta count must be positive"));
+                    double OrderValue=0.,CountValue=1.;
+                    if(!Row->TryGetNumberField(TEXT("order"),OrderValue)||!Row->TryGetNumberField(TEXT("count"),CountValue)||
+                       !FMath::IsFinite(OrderValue)||!FMath::IsFinite(CountValue)||OrderValue<0.||CountValue<1.||
+                       FMath::FloorToDouble(OrderValue)!=OrderValue||FMath::FloorToDouble(CountValue)!=CountValue)
+                        return Fail(TEXT("morph order or count invalid"));
+                    M.Order=static_cast<int32>(OrderValue);M.Count=static_cast<int32>(CountValue);
+                    if(M.Mode!=TEXT("MANUAL")&&M.Mode!=TEXT("ANIMATED")&&M.Mode!=TEXT("FOLLOW"))
+                        return Fail(TEXT("unsupported morph mode"));
+                    if(M.Group.IsEmpty())M.GroupMode.Reset();
+                    else if(M.GroupMode!=TEXT("SYNC")&&(M.GroupMode!=TEXT("SEQUENCE")||M.Order>=M.Count))
+                        return Fail(TEXT("invalid morph group_mode or order"));
+                    if(!ParseTests(Row,TEXT("condition_tests"),Routes[J],M.ConditionTests)||
+                       !ParseTests(Row,TEXT("follow_tests"),Routes[J],M.FollowTests))
+                        return false;
+                    if(M.Mode==TEXT("FOLLOW") && M.FollowTests.IsEmpty())
+                        return Fail(TEXT("FOLLOW morph requires non-empty follow_tests"));
+                    M.ValueState=FName(*FString::Printf(TEXT("SPMorphValue_%d"),I));
+                    M.SpeedState=FName(*FString::Printf(TEXT("SPMorphSpeed_%d"),I));
+                    M.PlayingState=FName(*FString::Printf(TEXT("SPMorphPlaying_%d"),I));
+                    M.DirectionState=FName(*FString::Printf(TEXT("SPMorphDirection_%d"),I));
+                    M.EvalState=FName(*FString::Printf(TEXT("SPMorphEval_%d"),I));
+                    const TArray<TSharedPtr<FJsonValue>>* MorphBones=nullptr;
+                    if(Row->TryGetArrayField(TEXT("bones"),MorphBones)){
+                        for(const auto& Item:*MorphBones){
+                            if(!Item.IsValid()||Item->Type!=EJson::Object)return Fail(TEXT("morph bone entry must be an object"));
+                            const auto& Obj=Item->AsObject();
+                            auto& B=M.Bones.AddDefaulted_GetRef();
+                            B.Bone=FName(*Obj->GetStringField(TEXT("bone")));
+                            B.Parent=FName(*Obj->GetStringField(TEXT("parent")));
+                            const TArray<TSharedPtr<FJsonValue>>* DeltaArr=nullptr;
+                            if(B.Bone.IsNone()||B.Parent.IsNone()||!Obj->TryGetArrayField(TEXT("component_delta"),DeltaArr)||DeltaArr->Num()!=3)
+                                return Fail(TEXT("morph bone missing bone, parent, or component_delta"));
+                            B.ComponentDelta=FVector((*DeltaArr)[0]->AsNumber(),(*DeltaArr)[1]->AsNumber(),(*DeltaArr)[2]->AsNumber());
+                            if(B.ComponentDelta.ContainsNaN())return Fail(TEXT("morph bone component_delta contains NaN"));
+                        }
+                    }
+                    if(M.Bones.IsEmpty())return Fail(TEXT("morph entry missing bone-driven SP_MB_* bones"));
+                }
+            }
+            TMap<FString,int32> Groups;
+            for(int32 I=0;I<Morphs.Num();++I){
+                auto& M=Morphs[I];const FString Key=M.Group.IsEmpty()?M.Name:M.Group;
+                int32* Found=Groups.Find(Key);
+                if(Found){
+                    auto& Group=MorphControls[*Found];
+                    if(Group.Mode!=M.Mode)return Fail(TEXT("morph group has conflicting modes"));
+                    M.ControlGroup=*Found;Group.Members.Add(I);
+                }else{
+                    M.ControlGroup=MorphControls.Num();Groups.Add(Key,M.ControlGroup);
+                    auto& Group=MorphControls.AddDefaulted_GetRef();
+                    Group.Key=Key;Group.Label=M.Label;Group.Mode=M.Mode;Group.Default=M.Default;
+                    Group.Speed=M.Speed;Group.Playing=M.Playing;Group.Members.Add(I);
+                    const uint32 Id=FCrc::StrCrc32(*Key);
+                    Group.ValueState=FName(*FString::Printf(TEXT("SPMorphValue_%08X"),Id));
+                    Group.SpeedState=FName(*FString::Printf(TEXT("SPMorphSpeed_%08X"),Id));
+                    Group.PlayingState=FName(*FString::Printf(TEXT("SPMorphPlaying_%08X"),Id));
+                    Group.DirectionState=FName(*FString::Printf(TEXT("SPMorphDirection_%08X"),Id));
+                    Group.SliderWidget=FName(*FString::Printf(TEXT("SPMorphSlider_%d"),M.ControlGroup));
+                    Group.PlayButton=FName(*FString::Printf(TEXT("SPMorphPlay_%d"),M.ControlGroup));
+                    Group.LabelWidget=FName(*FString::Printf(TEXT("SPMorphLabel_%d"),M.ControlGroup));
+                    Group.Status=FName(*FString::Printf(TEXT("SPMorphStatus_%d"),M.ControlGroup));
+                    Group.ValueSave=FName(*FString::Printf(TEXT("MorphValue_%08X"),Id));
+                    Group.SpeedSave=FName(*FString::Printf(TEXT("MorphSpeed_%08X"),Id));
+                    Group.PlayingSave=FName(*FString::Printf(TEXT("MorphPlaying_%08X"),Id));
+                }
+            }
+        }
+        if(!HasPanel() && (HasVisibilityFollowers() || HasDynamics())){
             Widget=Base+TEXT("/WBP_SPMotion");
         }
-        return LODs>=1 && LODs<=12 && (HasControls() || HasVisibilityFollowers() || HasDynamics()) && Host.StartsWith(TEXT("/Game/SPForge/"));
+        if(!(LODs>=1 && LODs<=12 && (HasPanel() || HasVisibilityFollowers() || HasDynamics()) && Host.StartsWith(TEXT("/Game/SPForge/"))))
+            return Fail(TEXT("final settings validation failed"));
+        return true;
     }
 };
 inline FSPSettings& SPSettings(){static FSPSettings S;return S;}

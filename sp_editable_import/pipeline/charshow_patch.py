@@ -15,16 +15,44 @@ import struct
 import game_iostore
 
 _HERO_RE = re.compile(r'^/Game/ArtRes/CharRes/Hero/([A-Z0-9_-]+)/', re.IGNORECASE)
+_BODY_PKG_RE = re.compile(r'^/Game/ArtRes/CharRes/(Hero|Boss|NPC)/([A-Z0-9_-]+)/', re.IGNORECASE)
 _BODY_RE = re.compile(r'(?:^|_)Body[0-9]*$', re.IGNORECASE)
 _COMPONENT_SUFFIX = r'(?:_GEN_VARIABLE|_INST|_Component)?(?:_[0-9]+)?'
 _MESH_FIELDS = ('SkeletalMesh', 'SkinnedAsset')
 _CHARSHOW_BP_PREFIX = '/Game/ArtRes/LevelSequenceRes/CharShow/BP_CharShow/'
+_STATIC_PP_PREFIXES = (
+    '/Game/ArtRes/LevelSequenceRes/CharShow/BP_CharShow/',
+    '/Game/ArtRes/Ultimate/',
+    '/Game/ArtRes/GaCha/',
+    '/Game/ArtRes/LevelSequenceRes/GaCha/',
+    '/Game/ArtRes/SeqRes/',
+    '/Game/InteractableObjectActor/',
+)
+_PKG_CONTAINS_MAP = 0x00020000
+_CANDIDATE_LEAF_PREFIXES = ('BP_', 'ULTIMATE_', 'GACHA_', 'CHARSHOW_', 'LV_', 'L_')
 _NULL_OBJECT_INDEX = (1 << 64) - 1
 _SLOT_STEM_RE = re.compile(
     r'(?:^|_)(Skin\d+_[A-Z0-9]+|Body\d+_[A-Z0-9]+|Duct\d+_[A-Z0-9]+|Glass\d+_[A-Z0-9]+|'
     r'Mask\d+_[A-Z0-9]+|Saw\d+_[A-Z0-9]+|Shoes\d+_[A-Z0-9]+|Equip\d+_[A-Z0-9]+|Pistol\d+_[A-Z0-9]+)',
     re.IGNORECASE,
 )
+
+
+def _target_body(plan: dict) -> tuple[str, str] | None:
+    """Static post-process patching applies to Hero, Boss, and NPC body meshes."""
+    if plan.get('hair_profile') or plan.get('accessory_profile'):
+        return None
+    package = str(plan.get('package') or '')
+    match = _BODY_PKG_RE.match(package)
+    if not match or not re.fullmatch(r'/Game(?:/[A-Z0-9_-]+)+', package, re.IGNORECASE):
+        return None
+    category, owner = match.group(1), match.group(2)
+    leaf = package.rsplit('/', 1)[-1]
+    if not _BODY_RE.search(leaf) or str(plan.get('object', leaf)).casefold() != leaf.casefold():
+        return None
+    if category.casefold() == 'hero' and str(plan.get('character') or owner).casefold() != owner.casefold():
+        return None
+    return owner, package
 
 
 def _hero_body(plan: dict) -> tuple[str, str] | None:
@@ -233,9 +261,10 @@ def _direct_body_binding(raw: bytes, zen: dict, props: list, mesh: str) -> bool 
 
 
 def _template_binds_target(store, cache: dict, template: tuple[str, int], mesh: str) -> bool:
-    """Resolve a map's exact CharShow BP template by its imported public export hash."""
+    """Resolve a map's exact BP template by its imported public export hash."""
     package, public_hash = template
-    if (not package.casefold().startswith(_CHARSHOW_BP_PREFIX.casefold())
+    pkg_low = package.casefold()
+    if (not any(pkg_low.startswith(pref.casefold()) for pref in _STATIC_PP_PREFIXES)
             or not re.fullmatch(r'/Game(?:/[A-Z0-9_-]+)+', package, re.IGNORECASE)):
         return False
     if package not in cache:
@@ -414,35 +443,68 @@ def patch_charshow_map(
     return verify['pkg'], patched, verify['packages'], report
 
 
+def _is_pp_candidate_path(pkg: str) -> bool:
+    if not pkg.isascii():
+        return False
+    low = pkg.lower()
+    leaf_up = pkg.rsplit('/', 1)[-1].upper()
+    return (
+        leaf_up.startswith(_CANDIDATE_LEAF_PREFIXES)
+        or '/level/' in low
+        or '/bp/' in low
+        or '/bp_char/' in low
+    )
+
+
+def _get_pp_candidates(store: game_iostore.GameIoStore) -> list[str]:
+    cached = getattr(store, '_sp_pp_candidates_cache', None)
+    if cached is not None:
+        return cached
+    seen: set[str] = set()
+    out: list[str] = []
+    for pref in _STATIC_PP_PREFIXES:
+        for pkg in store.list_packages(pref):
+            if pkg not in seen and _is_pp_candidate_path(pkg):
+                seen.add(pkg)
+                out.append(pkg)
+    try:
+        setattr(store, '_sp_pp_candidates_cache', out)
+    except Exception:
+        pass
+    return out
+
+
 def patch_charshow_bps(
     plan: dict,
     store: game_iostore.GameIoStore | None = None,
     engine=None,
 ) -> list[tuple[str, bytes, list[str], dict]]:
-    """Boundary 4B: Clear bDisablePostProcessBlueprint in BP_*_CharShow body components.
+    """Boundary 4B: Clear bDisablePostProcessBlueprint in CharShow/Ultimate/GaCha/SeqRes/Interactable assets.
 
-    Returns list of (bp_package_path, patched_bytes, imported_packages, report).
+    Covers both direct Blueprints (.uasset) and Level maps (.umap) under _STATIC_PP_PREFIXES,
+    clearing ONLY exports that bind the target body mesh.
+    Returns list of (package_path, patched_bytes, imported_packages, report).
     """
-    target = _hero_body(plan)
+    target = _target_body(plan)
     if target is None:
         return []
-    hero, mesh_pkg = target
+    _owner, mesh_pkg = target
     if store is None:
         store = game_iostore.open_default(engine=engine)
     if store is None:
         return []
 
-    hero_low = hero.lower()
     mesh_low = mesh_pkg.lower()
-    bp_candidates = [
-        p for p in store.list_packages(_CHARSHOW_BP_PREFIX)
-        if hero_low in p.lower() and 'charshow' in p.rsplit('/', 1)[-1].lower()
-    ]
+    bp_candidates = _get_pp_candidates(store)
+    template_cache: dict = {}
     results: list[tuple[str, bytes, list[str], dict]] = []
 
     for bp_pkg in bp_candidates:
-        raw = store.read_package(bp_pkg)
-        if not raw:
+        try:
+            raw = store.read_package(bp_pkg)
+        except Exception:
+            continue
+        if not raw or b'bDisablePostProcessBlueprint' not in raw:
             continue
         try:
             zen = _parse_zen(raw)
@@ -451,13 +513,19 @@ def patch_charshow_bps(
         if (zen['pkg'].casefold() != bp_pkg.casefold()
                 or 'bDisablePostProcessBlueprint' not in zen['names']):
             continue
-        if not any(imp.lower() == mesh_low for imp in zen['packages']):
+        is_umap = bool(struct.unpack_from('<13I', raw)[4] & _PKG_CONTAINS_MAP)
+        direct_import = any(imp.lower() == mesh_low for imp in zen['packages'])
+        if not direct_import and not is_umap:
             continue
 
         out = bytearray(raw)
         patched_exports: list[dict] = []
 
-        for i, cname, props in _body_components(raw, zen, mesh_pkg, 'bDisablePostProcessBlueprint'):
+        for i, cname, props in _body_components(
+            raw, zen, mesh_pkg, 'bDisablePostProcessBlueprint',
+            store=store if is_umap else None,
+            template_cache=template_cache if is_umap else None,
+        ):
             for key, types, _at, plen, pflags, flag_pos in props:
                 if key == 'bDisablePostProcessBlueprint' and types == ['BoolProperty'] and plen == 0:
                     if pflags & 0x10:
@@ -476,7 +544,11 @@ def patch_charshow_bps(
 
         verify = _parse_zen(patched)
         unverified = {(r['export_index'], r['export'], r['flag_offset'], r['new_flags']) for r in patched_exports}
-        for i, cname, props in _body_components(patched, verify, mesh_pkg, 'bDisablePostProcessBlueprint'):
+        for i, cname, props in _body_components(
+            patched, verify, mesh_pkg, 'bDisablePostProcessBlueprint',
+            store=store if is_umap else None,
+            template_cache=template_cache if is_umap else None,
+        ):
             for key, types, _at, plen, pflags, flag_pos in props:
                 if key == 'bDisablePostProcessBlueprint' and types == ['BoolProperty'] and plen == 0:
                     unverified.discard((i, cname, flag_pos, pflags))
@@ -485,7 +557,7 @@ def patch_charshow_bps(
 
         report = dict(
             package=verify['pkg'],
-            is_umap=False,
+            is_umap=is_umap,
             mesh=mesh_pkg,
             meshes=[mesh_pkg],
             patched_exports=patched_exports,
@@ -514,6 +586,14 @@ def _apply_edits(raw: bytes, edits: _Edits, *, reverse=False) -> bytes:
     return bytes(out)
 
 
+def _is_override_report(report: dict) -> bool:
+    has_cleared = 'cleared' in report
+    has_flags = 'patched_exports' in report
+    if has_cleared == has_flags:
+        raise ValueError('Invalid CharShow patch report')
+    return has_cleared
+
+
 def _checked_patch(payload: bytes, report: dict) -> tuple[bytes, _Edits]:
     """Recover the exact source and permitted edits from a generated report."""
     edits: _Edits = {}
@@ -521,8 +601,9 @@ def _checked_patch(payload: bytes, report: dict) -> tuple[bytes, _Edits]:
         is_map = report['is_umap']
         if type(is_map) is not bool:
             raise ValueError('Invalid CharShow patch type')
-        for record in report['cleared' if is_map else 'patched_exports']:
-            if is_map:
+        is_override = _is_override_report(report)
+        for record in report['cleared' if is_override else 'patched_exports']:
+            if is_override:
                 offset = record['offset']
                 old = struct.pack('<i', record['old_ref'])
                 new = bytes(4)
@@ -564,8 +645,10 @@ def merge_charshow_patches(previous: _Patch | None, incoming: _Patch) -> _Patch:
 
     previous_data, previous_imports, previous_report = previous
     previous_raw, combined = _checked_patch(previous_data, previous_report)
+    is_override = _is_override_report(report)
     if (previous_report['package'] != report['package']
             or previous_report['is_umap'] != report['is_umap']
+            or _is_override_report(previous_report) != is_override
             or previous_imports != imports or previous_raw != raw):
         raise ValueError('CharShow patches do not share the same original package and dependencies')
 
@@ -575,9 +658,8 @@ def merge_charshow_patches(previous: _Patch | None, incoming: _Patch) -> _Patch:
         combined[offset] = change
     patched = _apply_edits(raw, combined)
 
-    is_map = report['is_umap']
-    record_field = 'cleared' if is_map else 'patched_exports'
-    offset_field = 'offset' if is_map else 'flag_offset'
+    record_field = 'cleared' if is_override else 'patched_exports'
+    offset_field = 'offset' if is_override else 'flag_offset'
     records: list[dict] = []
     for record in previous_report[record_field] + report[record_field]:
         if record not in records:
@@ -588,7 +670,7 @@ def merge_charshow_patches(previous: _Patch | None, incoming: _Patch) -> _Patch:
     merged_report.update(mesh=meshes[0], meshes=meshes,
                          patched_sha256=hashlib.sha256(patched).hexdigest())
     merged_report[record_field] = records
-    if is_map:
+    if is_override:
         components = list(dict.fromkeys(r['component'] for r in records))
         merged_report.update(component=components[0], components=components,
                              cleared_indices=sorted({r['index'] for r in records}))

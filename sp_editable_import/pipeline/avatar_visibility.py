@@ -9,6 +9,8 @@ import struct
 from sp_pack import expand_names, objecthash, _parse_name_batch, getbody, tags, check, U, u, q
 
 ROOT = '/Game/LogicRes/Configs/SPCharacterDataDriven/InstanceCharacterData/'
+PLOT_PROXY_ROOT = '/Game/LogicRes/Configs/SPCharacterDataDriven/PlotProxy/Character/'
+ROOTS = (ROOT, PLOT_PROXY_ROOT)
 
 
 def _fieldset(blob, offset):
@@ -30,7 +32,7 @@ def _read(raw):
     h, names, objects, data, name_end = getbody(raw)
     package = names[h[2]]
     check(
-        package.startswith(ROOT)
+        package.startswith(ROOTS)
         and len(objects) == 1
         and package.rsplit('/', 1)[-1].startswith('CDA_PawnAvatar_')
         and objects[0] == (package.rsplit('/', 1)[-1], 0, len(data))
@@ -292,21 +294,27 @@ def matching_avatars(plan, store, warn):
                 yield pkg, data
     if store is None:
         return
-    prefix = ROOT + plan['character'] + '/'
-    for pkg in store.list_packages(prefix):
-        if not pkg.rsplit('/',1)[-1].startswith('CDA_PawnAvatar_') or pkg.casefold() in found:
-            continue
-        data = store.read_package(pkg)
-        if not data or len(data) > 8*1024**2:
-            warn('无法读取编队配置 '+pkg)
-            continue
-        try:
-            name, leader, *_ = _read(data)
-        except NoMaterialGroups:
-            continue
-        except (AssertionError, ValueError, IndexError, KeyError, struct.error, UnicodeError):
-            warn('跳过不支持的编队配置 '+pkg)
-            continue
-        if leader == mesh:
-            check(name == pkg, '编队配置包名不一致 '+pkg)
-            yield pkg, data
+    prefixes = (
+        ROOT + plan['character'] + '/',
+        PLOT_PROXY_ROOT + plan['character'] + '/',
+        PLOT_PROXY_ROOT,
+    )
+    for prefix in prefixes:
+        for pkg in store.list_packages(prefix):
+            if not pkg.rsplit('/',1)[-1].startswith('CDA_PawnAvatar_') or pkg.casefold() in found:
+                continue
+            found.add(pkg.casefold())
+            data = store.read_package(pkg)
+            if not data or len(data) > 8*1024**2:
+                warn('无法读取编队配置 '+pkg)
+                continue
+            try:
+                name, leader, *_ = _read(data)
+            except NoMaterialGroups:
+                continue
+            except (AssertionError, ValueError, IndexError, KeyError, struct.error, UnicodeError):
+                warn('跳过不支持的编队配置 '+pkg)
+                continue
+            if leader == mesh:
+                check(name == pkg, '编队配置包名不一致 '+pkg)
+                yield pkg, data

@@ -427,7 +427,8 @@ def audit(obj):
     if len(mesh.uv_layers)!=meta["uv_count"]:
         report.append("UV 图层数与导入时不一致")
     if len(mesh.color_attributes)!=meta["color_count"]:
-        report.append("顶点色层数与导入时不一致")
+        layers = ', '.join(attr.name for attr in mesh.color_attributes) or '无'
+        report.append(f"{obj.name} 顶点色层数与导入时不一致（当前 {len(mesh.color_attributes)} 层: {layers}，导入时 {meta['color_count']} 层）")
     if meta['bone_count']:
         rig=obj.find_armature()
         if not rig or len(rig.data.bones)<meta['bone_count']:

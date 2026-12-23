@@ -4,7 +4,7 @@
 
 SP Forge lets you edit a Silver Palace character in Blender and start a local Unreal Engine build from the same sidebar. The interface is in Simplified Chinese. The control names below are English descriptions. Use the icons, colors and menu positions to find them.
 
-[Setup](#install-and-configure) · [Control map](#find-the-controls) · [Import](#prepare-your-source-files) · [Materials](#assign-materials-and-control-visibility) · [Outfits](#switch-between-outfits) · [Linked colors](#link-colors-within-one-mesh) · [Physics](#add-a-physics-chain) · [Collision](#fit-collision-spheres-to-a-material) · [Hair and body](#choose-what-to-package) · [PNG only](#package-selected-pngs) · [Previews](#team-previews-and-physics) · [Build](#build-and-check-the-result) · [Troubleshooting](#troubleshooting)
+[Setup](#install-and-configure) · [Control map](#find-the-controls) · [Import](#prepare-your-source-files) · [Materials](#assign-materials-and-control-visibility) · [Outfits](#switch-between-outfits) · [Linked colors](#link-colors-within-one-mesh) · [Shape keys](#bone-driven-shape-keys) · [Physics](#add-a-physics-chain) · [Collision](#fit-collision-spheres-to-a-material) · [Hair and body](#choose-what-to-package) · [PNG only](#package-selected-pngs) · [Previews](#team-previews-and-physics) · [Build](#build-and-check-the-result) · [Troubleshooting](#troubleshooting)
 
 ## Install and configure
 
@@ -72,6 +72,7 @@ SP Forge
   Status and output folder
 
 Physics chains      Add bones, paint weights and set up collision
+Shape keys          Configure bone-driven morphs (BAKE / MANUAL / FOLLOW / ANIMATED)
 Build settings      Panel artwork, output and tool paths
 ```
 
@@ -177,6 +178,20 @@ Give two or more green material instances **on the same mesh** the same complete
 Pressing `Alt+1` once selects blue trim and navy cloth together. Press again for gold trim and red cloth. The third press restores each original, including separate back-face textures where present. Each palette must have **the same number of choices, counting the original**. A three-choice list paired with four choices stops the build. The check names the combination, the conflicting instances and their counts. A color-only mesh also supports this feature.
 
 A body and a hair mesh may share the same panel in a joint package. Their color controls must have different shortcuts even when the lists have equal lengths. The same restriction applies to any two independent meshes. Use one panel key for the character and reserve a unique shortcut for each switch. To toggle several parts together, connect their group to one switch input.
+
+## Bone-driven shape keys
+
+Expand **形态键（骨骼驱动）** in the SP sidebar to turn Blender relative shape keys into runtime controls without relying on native UE `UMorphTarget` assets.
+
+1. Author relative shape keys on the mesh in Blender (leave `Basis` as the rest shape). Click **同步形态键** to populate the list.
+2. Choose a mode per shape key:
+   - **静态烘焙 (`BAKE`, default)** — Bakes the current value into the exported rest mesh (`0` extra bones).
+   - **手动滑杆 (`MANUAL`)** — Adds a `0..1` slider to the in-game `WBP_Cloak` panel (saved per character).
+   - **跟随槽位/开关 (`FOLLOW`)** — Automatically drives `0` or `1` from a SP-Forge material slot visibility or switch/outfit choice, with optional inversion. In multi-mesh builds, matching `FOLLOW` shape keys on companion meshes inherit the same follow binding automatically.
+   - **循环动画 (`ANIMATED`)** — Ping-pongs continuously between `0` and `1` with a speed slider (`0.1..2.0`) and Play/Pause checkbox, phase-synchronized across peers even while the panel is closed.
+3. Optional **联动组 (`group`)** lets multiple keys share one control (`SYNC` moves together; `SEQUENCE` ramps sequentially in list order), and **条件开关** gates any key so it evaluates to `0` when its predicate is inactive.
+
+During export, SP Forge decomposes each runtime shape key into parent-exclusive `SP_MB_*` helper bones (`<= 8` influences/vertex, `<= 256` bones/section, `0` native `UMorphTarget` assets) driven by additive `ModifyBone` nodes in `ABP_CloakHost`.
 
 ## Add a physics chain
 
@@ -304,9 +319,9 @@ The worker looks for an existing game installation through `SP_GAME_DIR` or the 
 
 Open **查看场景兼容清单** in the build status area to see `compatibility.txt`. Check the entries for missing inputs, skipped actors, companion meshes and any extra packages. When the game source is unavailable, the worker uses available local inputs and reports the coverage gap. Check for overlapping package paths before installing multiple mods.
 
-- **Team screen visibility (`CDA_PawnAvatar_*`)** — Registers resident added slots and default-visible switchable slots into the character's `MainBody` visibility groups so parts remain visible on team screens without any external loader module.
-- **Character showcase (`CharShow`)** — Clears conflicting `OverrideMaterials` slots on `CharShow_<Hero>_Role.umap` (only when a non-placeholder slot conflicts with the level override; otherwise no `.umap` is emitted) and clears `bDisablePostProcessBlueprint` on the target body component inside `BP_*_CharShow`.
-- **Plot actors and co-skeleton followers (`PDA_*`)** — Routes same-character plot actors with explicit post-processing to `ABP_CloakHost`, filters foreign disguise actors, and preserves card/dealer actors while embedding `ABP_SPFollowEntry` into an eligible co-skeleton accessory (verified with `SPCheck -FollowTest`).
+- **Team and plot-proxy visibility (`CDA_PawnAvatar_*`)** — Scans both `InstanceCharacterData/` and `PlotProxy/Character/` to register resident added slots and default-visible switchable slots into the character's `MainBody` visibility groups so parts remain visible on team and office/plot screens without any external loader module.
+- **Character showcase and cutscenes (`CharShow`, `Ultimate`, `GaCha`, `SeqRes`, `InteractableObjectActor`)** — Clears conflicting `OverrideMaterials` slots on `CharShow_<Hero>_Role.umap` (only when a non-placeholder slot conflicts with the level override; otherwise no `.umap` is emitted) and clears `bDisablePostProcessBlueprint` on target body components across showcase, ultimate, gacha, sequence, and interactable Blueprints/levels.
+- **Plot actors, budgeted-tick recovery and co-skeleton followers (`PDA_*`)** — Routes same-character plot actors (including actors without an explicit native post-process reference when a single `PABP` is present) to `ABP_CloakHost`, wakes null-`PostProcessAnimInstance` and throttled `USkeletalMeshComponentBudgeted` peers while keeping paused/frozen team proxies disabled, runs a persistent adaptive `SPWakeHost` watchdog (`0.15s <-> 0.5s`) on `ABP_CloakHost`, filters foreign disguise actors, and preserves card/dealer actors while embedding `ABP_SPFollowEntry` into an eligible co-skeleton accessory (verified with `SPCheck -FollowTest` and `SPCheck -CheckMorphs`).
 
 Test several trips between gameplay, team preview and character view. Check that colors, physics and visibility survive re-entry. A preview in a separate world with no active controller still needs an entry point.
 

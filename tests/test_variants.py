@@ -260,5 +260,52 @@ class RetargetTests(unittest.TestCase):
         self.assertAlmostEqual(report['max_pos_mm'], 6.)
 
 
+class PlotRouteTests(unittest.TestCase):
+    def test_empty_native_post_still_matches_single_pabp_actor(self):
+        import struct
+        pipe_dir = str(ADDON / 'pipeline')
+        if pipe_dir not in sys.path:
+            sys.path.insert(0, pipe_dir)
+        plot_routes = importlib.import_module(PACKAGE + '.pipeline.plot_routes')
+
+        def _nb(names):
+            enc = [n.encode('utf-8') for n in names]
+            return (struct.pack('<IIQ', len(enc), sum(map(len, enc)), 0)
+                    + bytes(8 * len(enc))
+                    + b''.join(struct.pack('>H', len(v)) for v in enc)
+                    + b''.join(enc))
+
+        pkg = '/Game/LogicRes/DevelopGame/Plot/AvatarMeshAsset/PDA_PlotActor_Avatar_Test_Office'
+        mesh_pkg = '/Game/ArtRes/CharRes/Hero/Test/Default/Role/Meshes/SK_TestDefault_C_Body01'
+        pabp_pkg = '/Game/LogicRes/DevelopGame/CharacterComponents/Base/AnimBP/PABP/SP_PABP_Test_Office'
+        root_names = [pkg, 'PABP']
+        imports = [mesh_pkg, pabp_pkg]
+        pabp_cls = pabp_pkg.rsplit('/', 1)[1] + '_C'
+        pub = (plot_routes._u64_name(mesh_pkg.rsplit('/', 1)[1])
+               + plot_routes._u64_name(pabp_cls)
+               + plot_routes._u64_name('Default__' + pabp_cls))
+        idx = (struct.pack('<II', 0, 0x80000000 | 0)
+               + struct.pack('<II', 1, 0x80000000 | 1)
+               + struct.pack('<II', 2, 0x80000000 | 1))
+        header = bytearray(72) + _nb(root_names)
+        h6 = len(header)
+        header += pub
+        h7 = len(header)
+        header += idx
+        h8 = len(header)
+        header += bytes(72)
+        h9 = len(header)
+        h12 = len(header)
+        header += _nb(imports) + bytes(4 * len(imports))
+        h1 = len(header)
+        struct.pack_into('<13I', header, 0, 1, h1, 0, 0, 0, 0, h6, h7, h8, h9, h9, h9, h12)
+        blob = bytes(header)
+
+        hit = plot_routes.inspect_actor(blob, mesh_pkg, '')
+        self.assertEqual(hit, {'package': pkg, 'source': pabp_pkg})
+        self.assertEqual(plot_routes.inspect_actor(blob, mesh_pkg, pabp_pkg), hit)
+        self.assertIsNone(plot_routes.inspect_actor(blob, mesh_pkg, '/Game/Other/PABP'))
+
+
 if __name__ == '__main__':
     unittest.main()

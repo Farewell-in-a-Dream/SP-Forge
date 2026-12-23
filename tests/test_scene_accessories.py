@@ -64,6 +64,26 @@ class SceneTests(unittest.TestCase):
                     self.assertEqual(list(avatar.matching_avatars(plan, store, self.fail)),
                                      [(prefix + 'Test', b'local'), (prefix + 'Rider', expected)])
 
+    def test_scans_plot_proxy_character_avatars_and_deduplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = dict(package='/Game/Body', root=str(tmp), character='Test')
+            inst_pkg = avatar.ROOT + 'Test/CDA_PawnAvatar_Test'
+            proxy_pkg = avatar.PLOT_PROXY_ROOT + 'Test/CDA_PawnAvatar_Test_Office'
+            flat_proxy_pkg = avatar.PLOT_PROXY_ROOT + 'CDA_PawnAvatar_Test_Seat'
+            by_prefix = {
+                avatar.ROOT + 'Test/': [inst_pkg],
+                avatar.PLOT_PROXY_ROOT + 'Test/': [proxy_pkg],
+                avatar.PLOT_PROXY_ROOT: [proxy_pkg, flat_proxy_pkg],
+            }
+            payloads = {inst_pkg: b'inst', proxy_pkg: b'proxy', flat_proxy_pkg: b'flat'}
+            store = Mock()
+            store.list_packages.side_effect = lambda p: by_prefix.get(p, [])
+            store.read_package.side_effect = lambda p: payloads[p]
+            with patch.object(avatar, '_read', lambda raw: ({b'inst': inst_pkg, b'proxy': proxy_pkg, b'flat': flat_proxy_pkg}[raw], plan['package'])):
+                got = list(avatar.matching_avatars(plan, store, self.fail))
+            self.assertEqual(got, [(inst_pkg, b'inst'), (proxy_pkg, b'proxy'), (flat_proxy_pkg, b'flat')])
+            self.assertEqual(store.read_package.call_count, 3)
+
     def test_alias_table_uses_cooked_geometry(self):
         points = struct.pack('<12f', 0,0,0, 1,0,0, 0,2,0, 0,0,3)
         for width, kind in ((2, 'H'), (4, 'I')):

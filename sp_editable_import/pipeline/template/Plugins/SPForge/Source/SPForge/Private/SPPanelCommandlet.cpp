@@ -27,11 +27,14 @@
 #include "Kismet/KismetMathLibrary.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CallArrayFunction.h"
+#include "K2Node_CustomEvent.h"
 #include "K2Node_GetArrayItem.h"
 #include "K2Node_ExecutionSequence.h"
 #include "Kismet/KismetArrayLibrary.h"
+#include "Kismet/KismetStringLibrary.h"
 #include "K2Node_IfThenElse.h"
 #include "K2Node_Event.h"
+#include "K2Node_Self.h"
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
 #include "K2Node_ClassDynamicCast.h"
@@ -221,6 +224,81 @@ UEdGraphPin* AddSecondary(UEdGraph* AG,UEdGraphPin* In,USkeletalMesh* Mesh){
     return Pose(ToLocal,EGPD_Output);
 }
 
+float InitialMorphEval(const FSPMorph& M){
+    auto MatchDefaults=[](const TArray<FSPMorphTest>& Tests,bool Invert)->bool{
+        bool All=true;
+        for(const auto& Test:Tests){
+            // Native defaults: toggle bSPHidden_* = false (shown), outfit SPOutfit_* = 0.
+            if(Test.Choice!=INDEX_NONE && Test.Choice!=0){All=false;break;}
+        }
+        return All!=Invert;
+    };
+    if(!MatchDefaults(M.ConditionTests,M.ConditionInvert))return 0.f;
+    if(M.Mode==TEXT("FOLLOW"))return MatchDefaults(M.FollowTests,M.Invert)?1.f:0.f;
+    float Val=SPSettings().MorphControls[M.ControlGroup].Default;
+    if(M.GroupMode==TEXT("SEQUENCE"))Val=FMath::Clamp(Val*M.Count-M.Order,0.f,1.f);
+    return Val;
+}
+
+UEdGraphPin* AddMorphBones(UEdGraph* AG,UEdGraphPin* In,USkeletalMesh* Mesh,UAnimBlueprint* BP){
+    const auto& Settings=SPSettings();
+    const FReferenceSkeleton& Ref=Mesh->GetRefSkeleton();
+    const K* Schema=CastChecked<K>(AG->GetSchema());
+    FEdGraphPinType FloatPin;
+    FloatPin.PinCategory=K::PC_Real;
+    FloatPin.PinSubCategory=K::PC_Float;
+    bool AddedVars=false;
+    for(const auto& M:Settings.Morphs){
+        if(M.Route!=Settings.Local || M.Bones.IsEmpty())continue;
+        if(!BP->NewVariables.ContainsByPredicate([&](const FBPVariableDescription& V){return V.VarName==M.EvalState;})){
+            if(!FBlueprintEditorUtils::AddMemberVariable(BP,M.EvalState,FloatPin,*FString::SanitizeFloat(InitialMorphEval(M))))return nullptr;
+            AddedVars=true;
+        }
+    }
+    if(AddedVars && !Compile(BP))return nullptr;
+    int X=0;
+    auto* ToComponent=New<UAnimGraphNode_LocalToComponentSpace>(AG,X,900,[](auto*){});
+    Link(In,Pose(ToComponent,EGPD_Input));
+    auto* Current=ComponentPose(ToComponent,EGPD_Output);
+    for(const auto& M:Settings.Morphs){
+        if(M.Route!=Settings.Local || M.Bones.IsEmpty())continue;
+        for(const FSPMorphBone& B:M.Bones){
+            const int32 BoneIdx=Ref.FindBoneIndex(B.Bone);
+            const int32 ParentIdx=Ref.FindBoneIndex(B.Parent);
+            if(BoneIdx==INDEX_NONE || ParentIdx==INDEX_NONE || Ref.GetParentIndex(BoneIdx)!=ParentIdx){
+                UE_LOG(LogTemp,Error,TEXT("SP_MORPH_BONES missing or misparented bone %s -> %s"),*B.Bone.ToString(),*B.Parent.ToString());
+                return nullptr;
+            }
+            FTransform RestParent=Ref.GetRefBonePose()[ParentIdx];
+            for(int32 P=Ref.GetParentIndex(ParentIdx);P!=INDEX_NONE;P=Ref.GetParentIndex(P))
+                RestParent*=Ref.GetRefBonePose()[P];
+            const FVector LocalDelta=RestParent.InverseTransformVector(B.ComponentDelta);
+            if(LocalDelta.ContainsNaN())return nullptr;
+            X+=340;
+            auto* Mod=New<UAnimGraphNode_ModifyBone>(AG,X,900,[&](auto* G){
+                G->Node.BoneToModify.BoneName=B.Bone;
+                G->Node.TranslationMode=BMM_Additive;
+                G->Node.TranslationSpace=BCS_ParentBoneSpace;
+                G->Node.Translation=LocalDelta;
+                G->Node.RotationMode=BMM_Ignore;
+                G->Node.ScaleMode=BMM_Ignore;
+                G->Node.AlphaInputType=EAnimAlphaInputType::Float;
+                G->Node.Alpha=0.f;
+            });
+            if(auto* Translation=Mod->FindPin(TEXT("Translation"),EGPD_Input)){
+                GetDefault<K>()->TrySetDefaultValue(*Translation,FString::Printf(TEXT("%.9f,%.9f,%.9f"),LocalDelta.X,LocalDelta.Y,LocalDelta.Z));
+            }
+            auto* GetEval=Schema->SpawnVariableGetNode(FVector2D(X-120,1140),AG,M.EvalState,nullptr);
+            Link(Pin(GetEval,M.EvalState,EGPD_Output),Pin(Mod,TEXT("Alpha")));
+            Link(Current,ComponentPose(Mod,EGPD_Input));
+            Current=ComponentPose(Mod,EGPD_Output);
+        }
+    }
+    auto* ToLocal=New<UAnimGraphNode_ComponentToLocalSpace>(AG,X+340,900,[](auto*){});
+    Link(Current,ComponentPose(ToLocal,EGPD_Input));
+    return Pose(ToLocal,EGPD_Output);
+}
+
 bool MakePose(UAnimBlueprint* BP,UClass* Source,USkeletalMesh* Mesh=nullptr){
     UEdGraph* AG=nullptr;
     UAnimGraphNode_Root* Root=nullptr;
@@ -248,6 +326,12 @@ bool MakePose(UAnimBlueprint* BP,UClass* Source,USkeletalMesh* Mesh=nullptr){
     if(Mesh && !SPSettings().Dynamics.IsEmpty()){
         Out=AddSecondary(AG,Out,Mesh);if(!Out)return false;
     }
+    const bool HasMorphBones=Mesh && SPSettings().Morphs.ContainsByPredicate([&](const FSPMorph& M){
+        return M.Route==SPSettings().Local && !M.Bones.IsEmpty();
+    });
+    if(HasMorphBones){
+        Out=AddMorphBones(AG,Out,Mesh,BP);if(!Out)return false;
+    }
     Link(Out,Pose(Root,EGPD_Input));
     if(!Good||!Compile(BP))return false;
     auto* Cls=CastChecked<UAnimBlueprintGeneratedClass>(BP->GeneratedClass);
@@ -271,6 +355,99 @@ UEdGraphPin* Valid(UEdGraph* G,UEdGraphPin* Val,int X,int Y){
     auto* N=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("IsValid"),X,Y);
     Link(Val,Pin(N,TEXT("Object")));
     return Return(N);
+}
+// All state is per anim instance. Running this after the mesh gate means the
+// widget can stay closed without stopping the animation or a follow binding.
+void AddMorphRuntime(UEdGraph* G,const K* Schema,UEdGraphPin* Start,UEdGraphNode* Event){
+    const auto& Settings=SPSettings();
+    int X=3900,Y=1500;
+    auto Read=[&](FName Name)->UEdGraphPin*{
+        auto* Node=Schema->SpawnVariableGetNode(FVector2D(X,Y+=70),G,Name,nullptr);
+        return Pin(Node,Name,EGPD_Output);
+    };
+    auto Set=[&](UEdGraphPin* Flow,FName Name,UEdGraphPin* Value)->UEdGraphPin*{
+        auto* Node=Schema->SpawnVariableSetNode(FVector2D(X+1700,Y+=80),G,Name,nullptr);
+        Link(Flow,Exec(Node));Link(Value,Pin(Node,Name));return Then(Node);
+    };
+    auto Math=[&](const TCHAR* Func){
+        return Fn(G,UKismetMathLibrary::StaticClass(),Func,X+520,Y+=110);
+    };
+    auto Wire=[&](UEdGraphNode* N,const TCHAR* Arg,UEdGraphPin* V,const FString& Default){
+        auto* Input=Pin(N,Arg);
+        if(V)Link(V,Input);
+        else if(Input)Schema->TrySetDefaultValue(*Input,Default);
+    };
+    auto Op=[&](const TCHAR* F,UEdGraphPin* A,UEdGraphPin* B,const TCHAR* D=TEXT("0")){
+        auto* N=Math(F);Link(A,Pin(N,TEXT("A")));Wire(N,TEXT("B"),B,D);return Return(N);
+    };
+    auto Not=[&](UEdGraphPin* A){
+        auto* N=Math(TEXT("Not_PreBool"));Link(A,Pin(N,TEXT("A")));return Return(N);
+    };
+    auto Limit=[&](UEdGraphPin* Val,const TCHAR* Max){
+        auto* N=Math(TEXT("FClamp"));Link(Val,Pin(N,TEXT("Value")));
+        Wire(N,TEXT("Min"),nullptr,TEXT("0"));Wire(N,TEXT("Max"),nullptr,Max);return Return(N);
+    };
+    auto Choose=[&](UEdGraphPin* Yes,UEdGraphPin* No,UEdGraphPin* Test,const TCHAR* A=TEXT("1"),const TCHAR* B=TEXT("0")){
+        auto* N=Math(TEXT("SelectFloat"));Wire(N,TEXT("A"),Yes,A);Wire(N,TEXT("B"),No,B);
+        Link(Test,Pin(N,TEXT("bPickA")));return Return(N);
+    };
+    auto Predicate=[&](const TArray<FSPMorphTest>& Tests,bool Invert)->UEdGraphPin*{
+        UEdGraphPin* All=nullptr;
+        for(const auto& Test:Tests){
+            UEdGraphPin* Pass=(Test.Choice==INDEX_NONE)
+                ? Not(Read(Test.State))
+                : Op(TEXT("EqualEqual_IntInt"),Read(Test.State),nullptr,*FString::FromInt(Test.Choice));
+            All=All?Op(TEXT("BooleanAND"),All,Pass):Pass;
+        }
+        if(!All)All=Return(Math(TEXT("EqualEqual_IntInt")));
+        return Invert?Not(All):All;
+    };
+    auto* Sequence=New<UK2Node_ExecutionSequence>(G,X-450,Y,[](auto*){});
+    Link(Start,Exec(Sequence));int32 BranchIndex=0;
+    auto Branch=[&](){
+        if(BranchIndex>=2)Sequence->AddInputPin();
+        return Sequence->GetThenPinGivenIndex(BranchIndex++);
+    };
+    for(const auto& Group:Settings.MorphControls){
+        if(Group.Mode==TEXT("ANIMATED")){
+            UEdGraphPin* Any=nullptr;
+            for(const int32 Index:Group.Members){
+                if(Settings.Morphs[Index].Route!=Settings.Local)continue;
+                auto* On=Predicate(Settings.Morphs[Index].ConditionTests,Settings.Morphs[Index].ConditionInvert);
+                Any=Any?Op(TEXT("BooleanOR"),Any,On):On;
+            }
+            if(Any){
+                auto* Standalone=Not(Read(TEXT("bSPPeerAccepted")));
+                auto* Enabled=Op(TEXT("BooleanAND"),Op(TEXT("BooleanAND"),Read(Group.PlayingState),Any),Standalone);
+                auto* Playing=Gate(G,Branch(),Enabled,X+800,Y+=160);
+                auto* Dt=Limit(Pin(Event,TEXT("DeltaTimeX"),EGPD_Output),TEXT("0.1"));
+                auto* Advance=Op(TEXT("Multiply_DoubleDouble"),Dt,Read(Group.SpeedState));
+                auto* Directed=Op(TEXT("Multiply_DoubleDouble"),Advance,Read(Group.DirectionState));
+                auto* Next=Op(TEXT("Add_DoubleDouble"),Read(Group.ValueState),Directed);
+                auto* Saved=Set(Playing->GetThenPin(),Group.ValueState,Limit(Next,TEXT("1")));
+                auto* Top=Op(TEXT("GreaterEqual_DoubleDouble"),Read(Group.ValueState),nullptr,TEXT("1"));
+                auto* Bottom=Op(TEXT("LessEqual_DoubleDouble"),Read(Group.ValueState),nullptr);
+                auto* Positive=Choose(nullptr,Read(Group.DirectionState),Bottom);
+                Set(Saved,Group.DirectionState,Choose(nullptr,Positive,Top,TEXT("-1")));
+            }
+        }
+        for(const int32 Index:Group.Members){
+            const auto& M=Settings.Morphs[Index];if(M.Route!=Settings.Local)continue;
+            UEdGraphPin* Result=nullptr;
+            if(M.Mode==TEXT("FOLLOW")){
+                auto* Linked=Predicate(M.FollowTests,M.Invert);
+                Result=Choose(nullptr,nullptr,Linked,TEXT("1"),TEXT("0"));
+            }else{
+                Result=Read(Group.ValueState);
+                if(M.GroupMode==TEXT("SEQUENCE")){
+                    auto* Total=Op(TEXT("Multiply_DoubleDouble"),Result,nullptr,*FString::FromInt(M.Count));
+                    Result=Limit(Op(TEXT("Subtract_DoubleDouble"),Total,nullptr,*FString::FromInt(M.Order)),TEXT("1"));
+                }
+            }
+            Result=Choose(Result,nullptr,Predicate(M.ConditionTests,M.ConditionInvert));
+            Set(Branch(),M.EvalState,Result);
+        }
+    }
 }
 UEdGraphPin* AddVisibilityFollowers(UEdGraph* G,UEdGraphPin* Start,UEdGraphPin* Mesh,const FSPRoute& Route,int X,int Y){
     const int32 Count=Route.VisibilityFollowers.Num()*Route.LODs;
@@ -315,7 +492,8 @@ bool MakeVisibilitySync(UAnimBlueprint* BP){
     return Good&&Compile(BP)&&BP->GeneratedClass->IsFunctionImplementedInScript(TEXT("BlueprintUpdateAnimation"));
 }
 bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass,bool Follow=false){
-    const bool Silent=!SPSettings().HasControls();
+    const bool HasControls=SPSettings().HasControls();
+    const bool Silent=!SPSettings().HasPanel();
     const FName Member(TEXT("SPView"));
     FEdGraphPinType Var;
     Var.PinCategory=K::PC_Object;
@@ -329,12 +507,16 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass,bool Follow=false){
     if(Follow){
         FEdGraphPinType Field=Var;Field.PinSubCategoryObject=USkeletalMeshComponent::StaticClass();
         if(!FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPFollowBody"),Field) ||
-           !FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPFollowIndex"),Count))return false;
+           !FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPFollowIndex"),Count) ||
+           !FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("bSPFollowInitTried"),Flag,TEXT("false")))return false;
         Field.ContainerType=EPinContainerType::Array;Field.PinSubCategoryObject=UActorComponent::StaticClass();
         if(!FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPFollowComponents"),Field))return false;
     }
     if(!Silent && !Follow){
         const auto& LocalRoute=SPSettings().Routes[SPSettings().Local];
+        for(const auto& State:LocalRoute.MorphControlStates){
+            if(!FBlueprintEditorUtils::AddMemberVariable(BP,State.Key,State.Value?Count:Flag,State.Value?TEXT("0"):TEXT("false")))return false;
+        }
         for(const auto& Rule:LocalRoute.Visibility){
             const bool Hidden=Rule.Value.ContainsByPredicate([](const auto& Test){return Test.Value>0;});
             if(!FBlueprintEditorUtils::AddMemberVariable(BP,SPMask(Rule.Key),Flag,Hidden?TEXT("true"):TEXT("false")))return false;
@@ -344,10 +526,25 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass,bool Follow=false){
             if(!Field||Field->PropertyClass!=USkeletalMeshComponent::StaticClass())return false;
         }
     }
+    if(!Follow){
+        FEdGraphPinType FloatType;FloatType.PinCategory=K::PC_Real;FloatType.PinSubCategory=K::PC_Double;
+        for(const auto& M:SPSettings().MorphControls){
+            if(!FBlueprintEditorUtils::AddMemberVariable(BP,M.ValueState,FloatType,*FString::SanitizeFloat(M.Default))||
+               !FBlueprintEditorUtils::AddMemberVariable(BP,M.SpeedState,FloatType,*FString::SanitizeFloat(M.Speed))||
+               !FBlueprintEditorUtils::AddMemberVariable(BP,M.PlayingState,Flag,M.Playing?TEXT("true"):TEXT("false"))||
+               !FBlueprintEditorUtils::AddMemberVariable(BP,M.DirectionState,FloatType,TEXT("1")))return false;
+        }
+    }
     const FName Requested(TEXT("bSPPanelRequested"));
     if(!FBlueprintEditorUtils::AddMemberVariable(BP,Requested,Flag))return false;
     const FName Accepted(TEXT("bSPPeerAccepted"));
     if(!Silent && !Follow && !FBlueprintEditorUtils::AddMemberVariable(BP,Accepted,Flag))return false;
+    const bool HasLocalMotion=!Follow && (!SPSettings().Dynamics.IsEmpty() ||
+        SPSettings().Morphs.ContainsByPredicate([&](const FSPMorph& M){
+            return M.Route==SPSettings().Local && !M.Bones.IsEmpty();
+        }));
+    const FName WakeSlow(TEXT("bSPWakeSlow"));
+    if(!Follow && !FBlueprintEditorUtils::AddMemberVariable(BP,WakeSlow,Flag,TEXT("false")))return false;
     if(!FBlueprintEditorUtils::AddMemberVariable(BP,Member,Var))return false;
     if(!Compile(BP))return false;
     UEdGraph* G=FBlueprintEditorUtils::FindEventGraph(BP);
@@ -360,9 +557,10 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass,bool Follow=false){
     auto* Component=Return(Fn(G,UAnimInstance::StaticClass(),TEXT("GetOwningComponent"),-1100,580));
     UEdGraphPin* Body=Component;
     UEdGraphPin* Begin=nullptr;
+    UK2Node_Event* Event=nullptr;
     if(Follow)Begin=SPFollowTarget(G,Component,Body);
     else{
-        auto* Event=New<UK2Node_Event>(G,-1700,0,[](auto* N){
+        Event=New<UK2Node_Event>(G,-1700,0,[](auto* N){
             N->EventReference.SetExternalMember(TEXT("BlueprintUpdateAnimation"),UAnimInstance::StaticClass());
             N->bOverrideFunction=true;
         });
@@ -372,23 +570,184 @@ bool MakeBootstrap(UAnimBlueprint* BP,UClass* WidgetClass,bool Follow=false){
     auto* VisibilityStart=SPSettings().Routes.IsValidIndex(SPSettings().Local)
         ? AddVisibilityFollowers(G,Then(HasMesh),Body,SPSettings().Routes[SPSettings().Local],-650,0)
         : Then(HasMesh);
-    auto* Visible=Fn(G,USceneComponent::StaticClass(),TEXT("IsVisible"),-680,240);
-    Link(Body,Pin(Visible,K::PN_Self));
-    auto* IfVisible=Gate(G,VisibilityStart,Return(Visible),-410,0);
-    auto* CorrectSlot=IfVisible;
-    if(!Silent){
+    UEdGraphPin* SlotReady=VisibilityStart;
+    if(HasControls){
         auto* Index=Fn(G,UPrimitiveComponent::StaticClass(),TEXT("GetMaterialIndex"),-430,380);
         Link(Body,Pin(Index,K::PN_Self));
         S->TrySetDefaultValue(*Pin(Index,TEXT("MaterialSlotName")),SPSettings().LocalFirst().FirstSlot);
         auto* Match=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_IntInt"),-150,230);
         Link(Return(Index),Pin(Match,TEXT("A")));
         S->TrySetDefaultValue(*Pin(Match,TEXT("B")),FString::FromInt(SPSettings().LocalFirst().Slots[0]));
-        CorrectSlot=Gate(G,IfVisible->GetThenPin(),Return(Match),80,0);
+        SlotReady=Gate(G,VisibilityStart,Return(Match),-180,0)->GetThenPin();
     }
+    if(!Follow && !SPSettings().MorphControls.IsEmpty()){
+        auto* MorphSeq=New<UK2Node_ExecutionSequence>(G,-40,0,[](auto*){});
+        Link(SlotReady,Exec(MorphSeq));
+        AddMorphRuntime(G,S,MorphSeq->GetThenPinGivenIndex(0),Event);
+        SlotReady=MorphSeq->GetThenPinGivenIndex(1);
+    }
+    auto* Visible=Fn(G,USceneComponent::StaticClass(),TEXT("IsVisible"),-680,240);
+    Link(Body,Pin(Visible,K::PN_Self));
+    auto* IfVisible=Gate(G,SlotReady,Return(Visible),120,0);
     // Each visible instance runs its own post process. Keep only one panel per mesh
     // in this world. Unbound hosts retry at low frequency even without key input.
     auto* Work=New<UK2Node_ExecutionSequence>(G,310,0,[](auto*){});
-    Link(CorrectSlot->GetThenPin(),Exec(Work));
+    Link(IfVisible->GetThenPin(),Exec(Work));
+    if(!Follow){
+        const TCHAR* WakeFn=TEXT("SPWakeHost");
+        auto* SelfNode=New<UK2Node_Self>(G,-1700,-1500,[](auto*){});
+        auto* SelfPin=Pin(SelfNode,K::PN_Self,EGPD_Output);
+        auto* InitEv=New<UK2Node_Event>(G,-1700,-1900,[](auto* N){
+            N->EventReference.SetExternalMember(TEXT("BlueprintInitializeAnimation"),UAnimInstance::StaticClass());
+            N->bOverrideFunction=true;
+        });
+        auto* BeginEv=New<UK2Node_Event>(G,-1700,-1720,[](auto* N){
+            N->EventReference.SetExternalMember(TEXT("BlueprintBeginPlay"),UAnimInstance::StaticClass());
+            N->bOverrideFunction=true;
+        });
+        auto* ResetWake=S->SpawnVariableSetNode(FVector2D(-1420,-1820),G,WakeSlow,nullptr);
+        Link(Then(InitEv),Exec(ResetWake));
+        Link(Then(BeginEv),Exec(ResetWake));
+        S->TrySetDefaultValue(*Pin(ResetWake,WakeSlow),TEXT("false"));
+        auto* SetTimer=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("K2_SetTimer"),-1160,-1820);
+        Link(Then(ResetWake),Exec(SetTimer));
+        Link(SelfPin,Pin(SetTimer,TEXT("Object")));
+        S->TrySetDefaultValue(*Pin(SetTimer,TEXT("FunctionName")),WakeFn);
+        S->TrySetDefaultValue(*Pin(SetTimer,TEXT("Time")),TEXT("0.15"));
+        S->TrySetDefaultValue(*Pin(SetTimer,TEXT("bLooping")),TEXT("true"));
+        S->TrySetDefaultValue(*Pin(SetTimer,TEXT("bMaxOncePerFrame")),TEXT("true"));
+        auto* WakeEv=New<UK2Node_CustomEvent>(G,-1700,-1300,[&](auto* N){N->CustomFunctionName=FName(WakeFn);});
+        auto* WakeBody=Return(Fn(G,UAnimInstance::StaticClass(),TEXT("GetOwningComponent"),-1450,-1120));
+        auto* ClearTimer=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("K2_ClearTimer"),420,-1580);
+        Link(SelfPin,Pin(ClearTimer,TEXT("Object")));
+        S->TrySetDefaultValue(*Pin(ClearTimer,TEXT("FunctionName")),WakeFn);
+        auto* HasWakeBody=Gate(G,Then(WakeEv),Valid(G,WakeBody,-1250,-1160),-1150,-1300);
+        Link(HasWakeBody->GetElsePin(),Exec(ClearTimer));
+        auto* PostInst=Fn(G,USkeletalMeshComponent::StaticClass(),TEXT("GetPostProcessInstance"),-960,-1160);
+        Link(WakeBody,Pin(PostInst,K::PN_Self));
+        UEdGraphPin* PostFlow=HasWakeBody->GetThenPin();
+        if(PostInst->GetExecPin()){Link(PostFlow,PostInst->GetExecPin());PostFlow=Then(PostInst);}
+        auto* HasPostInst=Valid(G,Return(PostInst),-820,-1180);
+        auto* NoPostInst=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Not_PreBool"),-700,-1180);
+        Link(HasPostInst,Pin(NoPostInst,TEXT("A")));
+        auto* SameHost=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_ObjectObject"),-760,-1080);
+        Link(Return(PostInst),Pin(SameHost,TEXT("A")));Link(SelfPin,Pin(SameHost,TEXT("B")));
+        auto* StillOwner=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("BooleanOR"),-620,-1140);
+        Link(Return(NoPostInst),Pin(StillOwner,TEXT("A")));
+        Link(Return(SameHost),Pin(StillOwner,TEXT("B")));
+        auto* StillMe=Gate(G,PostFlow,Return(StillOwner),-520,-1300);
+        Link(StillMe->GetElsePin(),Exec(ClearTimer));
+        auto ReadMember=[&](UClass* Cls,const TCHAR* PropName,int X,int Y){
+            auto* N=New<UK2Node_VariableGet>(G,X,Y,[&](auto* Node){
+                auto* Prop=FindFProperty<FProperty>(Cls,PropName);check(Prop);Node->SetFromProperty(Prop,false,Cls);
+            });
+            Link(WakeBody,Pin(N,K::PN_Self));
+            return Pin(N,PropName,EGPD_Output);
+        };
+        auto* TickCall=Fn(G,UActorComponent::StaticClass(),TEXT("IsComponentTickEnabled"),-160,-1160);
+        Link(WakeBody,Pin(TickCall,K::PN_Self));
+        UEdGraphPin* GuardFlow=StillMe->GetThenPin();
+        if(TickCall->GetExecPin()){Link(GuardFlow,TickCall->GetExecPin());GuardFlow=Then(TickCall);}
+        auto* MainAnim=Fn(G,USkeletalMeshComponent::StaticClass(),TEXT("GetAnimInstance"),-160,-1040);
+        Link(WakeBody,Pin(MainAnim,K::PN_Self));
+        if(MainAnim->GetExecPin()){Link(GuardFlow,MainAnim->GetExecPin());GuardFlow=Then(MainAnim);}
+        auto* AnimMode=Fn(G,USkeletalMeshComponent::StaticClass(),TEXT("GetAnimationMode"),-160,-940);
+        Link(WakeBody,Pin(AnimMode,K::PN_Self));
+        auto* IsAnimBP=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_ByteByte"),-20,-940);
+        Link(Return(AnimMode),Pin(IsAnimBP,TEXT("A")));
+        S->TrySetDefaultValue(*Pin(IsAnimBP,TEXT("B")),TEXT("0"));
+        auto* HasBPAnim=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("BooleanAND"),-20,-1040);
+        Link(Valid(G,Return(MainAnim),-80,-1040),Pin(HasBPAnim,TEXT("A")));
+        Link(Return(IsAnimBP),Pin(HasBPAnim,TEXT("B")));
+        auto* TickOrAnim=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("BooleanOR"),-20,-1160);
+        Link(Return(TickCall),Pin(TickOrAnim,TEXT("A")));
+        Link(Return(HasBPAnim),Pin(TickOrAnim,TEXT("B")));
+        GuardFlow=Gate(G,GuardFlow,Return(TickOrAnim),80,-1300)->GetThenPin();
+        GuardFlow=Gate(G,GuardFlow,ReadMember(USkeletalMeshComponent::StaticClass(),TEXT("bPauseAnims"),80,-1140),240,-1300)->GetElsePin();
+        GuardFlow=Gate(G,GuardFlow,ReadMember(USkeletalMeshComponent::StaticClass(),TEXT("bNoSkeletonUpdate"),240,-1140),400,-1300)->GetElsePin();
+        GuardFlow=Gate(G,GuardFlow,Valid(G,ReadMember(USkinnedMeshComponent::StaticClass(),TEXT("LeaderPoseComponent"),400,-1140),520,-1140),560,-1300)->GetElsePin();
+        if(HasLocalMotion){
+            // Promote to AlwaysTickPoseAndRefreshBones only on BP_CharShow,
+            // budgeted (!TickEnabled && HasBPAnim), or restricted tick policies (> AlwaysTickPose).
+            auto* WakeOwner=Fn(G,UActorComponent::StaticClass(),TEXT("GetOwner"),600,-1020);
+            Link(WakeBody,Pin(WakeOwner,K::PN_Self));
+            auto* OwnerName=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("GetDisplayName"),640,-940);
+            Link(Return(WakeOwner),Pin(OwnerName,TEXT("Object")));
+            auto* IsShowcase=Fn(G,UKismetStringLibrary::StaticClass(),TEXT("StartsWith"),700,-940);
+            Link(Return(OwnerName),Pin(IsShowcase,TEXT("SourceString")));
+            S->TrySetDefaultValue(*Pin(IsShowcase,TEXT("InPrefix")),TEXT("BP_CharShow"));
+            auto* NotTick=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Not_PreBool"),600,-1100);
+            Link(Return(TickCall),Pin(NotTick,TEXT("A")));
+            auto* IsBudgeted=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("BooleanAND"),680,-1100);
+            Link(Return(NotTick),Pin(IsBudgeted,TEXT("A")));
+            Link(Return(HasBPAnim),Pin(IsBudgeted,TEXT("B")));
+            auto* CurOpt=ReadMember(USkinnedMeshComponent::StaticClass(),TEXT("VisibilityBasedAnimTickOption"),600,-1180);
+            auto* OptInt=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Conv_ByteToInt"),660,-1180);
+            Link(CurOpt,Pin(OptInt,TEXT("InByte")));
+            auto* IsRestricted=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Greater_IntInt"),720,-1180);
+            Link(Return(OptInt),Pin(IsRestricted,TEXT("A")));
+            S->TrySetDefaultValue(*Pin(IsRestricted,TEXT("B")),TEXT("1"));
+            auto* NeedPromoteA=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("BooleanOR"),760,-1100);
+            Link(Return(IsShowcase),Pin(NeedPromoteA,TEXT("A")));
+            Link(Return(IsBudgeted),Pin(NeedPromoteA,TEXT("B")));
+            auto* NeedPromote=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("BooleanOR"),800,-1140);
+            Link(Return(NeedPromoteA),Pin(NeedPromote,TEXT("A")));
+            Link(Return(IsRestricted),Pin(NeedPromote,TEXT("B")));
+            auto* PromoteSeq=New<UK2Node_ExecutionSequence>(G,700,-1300,[](auto*){});
+            Link(GuardFlow,Exec(PromoteSeq));
+            auto* ShouldPromote=Gate(G,PromoteSeq->GetThenPinGivenIndex(0),Return(NeedPromote),760,-1300);
+            auto* SetTickOpt=New<UK2Node_VariableSet>(G,860,-1300,[](auto* Node){
+                auto* Prop=FindFProperty<FProperty>(USkinnedMeshComponent::StaticClass(),TEXT("VisibilityBasedAnimTickOption"));
+                check(Prop);Node->SetFromProperty(Prop,false,USkinnedMeshComponent::StaticClass());
+            });
+            Link(ShouldPromote->GetThenPin(),Exec(SetTickOpt));Link(WakeBody,Pin(SetTickOpt,K::PN_Self));
+            S->TrySetDefaultValue(*Pin(SetTickOpt,TEXT("VisibilityBasedAnimTickOption")),TEXT("AlwaysTickPoseAndRefreshBones"));
+            GuardFlow=PromoteSeq->GetThenPinGivenIndex(1);
+        }
+        auto* IsOff=Fn(G,USkeletalMeshComponent::StaticClass(),TEXT("GetDisablePostProcessBlueprint"),960,-1160);
+        Link(WakeBody,Pin(IsOff,K::PN_Self));
+        if(IsOff->GetExecPin()){Link(GuardFlow,IsOff->GetExecPin());GuardFlow=Then(IsOff);}
+        auto* NeedWake=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("BooleanOR"),1040,-1160);
+        Link(Return(IsOff),Pin(NeedWake,TEXT("A")));
+        Link(Return(NoPostInst),Pin(NeedWake,TEXT("B")));
+        auto* NeedEnable=Gate(G,GuardFlow,Return(NeedWake),1120,-1300);
+        auto* NeedInit=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("SetBoolPropertyByName"),1240,-1300);
+        Link(NeedEnable->GetThenPin(),Exec(NeedInit));Link(WakeBody,Pin(NeedInit,TEXT("Object")));
+        S->TrySetDefaultValue(*Pin(NeedInit,TEXT("PropertyName")),TEXT("bNeedInitPostProcessAnimInstance"));
+        S->TrySetDefaultValue(*Pin(NeedInit,TEXT("Value")),TEXT("true"));
+        auto* EnablePP=Fn(G,USkeletalMeshComponent::StaticClass(),TEXT("SetDisablePostProcessBlueprint"),1420,-1300);
+        Link(Then(NeedInit),Exec(EnablePP));Link(WakeBody,Pin(EnablePP,K::PN_Self));
+        S->TrySetDefaultValue(*Pin(EnablePP,TEXT("bInDisablePostProcess")),TEXT("false"));
+        auto* GetSlowFast=S->SpawnVariableGetNode(FVector2D(1340,-1140),G,WakeSlow,nullptr);
+        auto* WasSlow=Gate(G,Then(EnablePP),Pin(GetSlowFast,WakeSlow,EGPD_Output),1560,-1300);
+        auto* MarkFast=S->SpawnVariableSetNode(FVector2D(1760,-1300),G,WakeSlow,nullptr);
+        Link(WasSlow->GetThenPin(),Exec(MarkFast));
+        S->TrySetDefaultValue(*Pin(MarkFast,WakeSlow),TEXT("false"));
+        auto* FastTimer=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("K2_SetTimer"),1960,-1300);
+        Link(Then(MarkFast),Exec(FastTimer));
+        Link(SelfPin,Pin(FastTimer,TEXT("Object")));
+        S->TrySetDefaultValue(*Pin(FastTimer,TEXT("FunctionName")),WakeFn);
+        S->TrySetDefaultValue(*Pin(FastTimer,TEXT("Time")),TEXT("0.15"));
+        S->TrySetDefaultValue(*Pin(FastTimer,TEXT("bLooping")),TEXT("true"));
+        S->TrySetDefaultValue(*Pin(FastTimer,TEXT("bMaxOncePerFrame")),TEXT("true"));
+        auto* GetSlowRelax=S->SpawnVariableGetNode(FVector2D(1120,-1520),G,WakeSlow,nullptr);
+        auto* NotSlow=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("Not_PreBool"),1260,-1520);
+        Link(Pin(GetSlowRelax,WakeSlow,EGPD_Output),Pin(NotSlow,TEXT("A")));
+        auto* CanRelax=Fn(G,UKismetMathLibrary::StaticClass(),TEXT("BooleanAND"),1400,-1520);
+        Link(Return(NotSlow),Pin(CanRelax,TEXT("A")));
+        Link(Valid(G,Current,1260,-1440),Pin(CanRelax,TEXT("B")));
+        auto* ShouldRelax=Gate(G,NeedEnable->GetElsePin(),Return(CanRelax),1560,-1520);
+        auto* MarkSlow=S->SpawnVariableSetNode(FVector2D(1760,-1520),G,WakeSlow,nullptr);
+        Link(ShouldRelax->GetThenPin(),Exec(MarkSlow));
+        S->TrySetDefaultValue(*Pin(MarkSlow,WakeSlow),TEXT("true"));
+        auto* SlowTimer=Fn(G,UKismetSystemLibrary::StaticClass(),TEXT("K2_SetTimer"),1960,-1520);
+        Link(Then(MarkSlow),Exec(SlowTimer));
+        Link(SelfPin,Pin(SlowTimer,TEXT("Object")));
+        S->TrySetDefaultValue(*Pin(SlowTimer,TEXT("FunctionName")),WakeFn);
+        S->TrySetDefaultValue(*Pin(SlowTimer,TEXT("Time")),TEXT("0.5"));
+        S->TrySetDefaultValue(*Pin(SlowTimer,TEXT("bLooping")),TEXT("true"));
+        S->TrySetDefaultValue(*Pin(SlowTimer,TEXT("bMaxOncePerFrame")),TEXT("true"));
+    }
     auto* Existing=Gate(G,Work->GetThenPinGivenIndex(0),Valid(G,Current,350,-480),540,-250);
     auto* InViewport=Fn(G,UUserWidget::StaticClass(),TEXT("IsInViewport"),700,-410);
     Link(Current,Pin(InViewport,K::PN_Self));
@@ -571,6 +930,20 @@ int32 USPPanelCommandlet::Main(const FString& Params)
     const TCHAR* OutName=TEXT("ABP_CloakHost");
     USkeletalMesh* Mesh=LoadObject<USkeletalMesh>(nullptr,*(Config.Mesh+TEXT(".")+FPackageName::GetShortName(Config.Mesh)));
     if(!Mesh||!Mesh->GetSkeleton())return 3;
+    const FReferenceSkeleton& MeshRef=Mesh->GetRefSkeleton();
+    for(const auto& Morph:Config.Morphs){
+        if(Morph.Route!=Config.Local)continue;
+        if(!Mesh->GetMorphTargets().IsEmpty()){
+            UE_LOG(LogTemp,Error,TEXT("SP_PANEL bone-driven morph mesh has unexpected MorphTargets on %s"),*Config.Mesh);return 3;
+        }
+        for(const auto& B:Morph.Bones){
+            const int32 Idx=MeshRef.FindBoneIndex(B.Bone);
+            const int32 PIdx=MeshRef.FindBoneIndex(B.Parent);
+            if(Idx==INDEX_NONE||PIdx==INDEX_NONE||MeshRef.GetParentIndex(Idx)!=PIdx){
+                UE_LOG(LogTemp,Error,TEXT("SP_PANEL morph bone missing %s -> %s on %s"),*B.Bone.ToString(),*B.Parent.ToString(),*Config.Mesh);return 3;
+            }
+        }
+    }
     UAnimBlueprint* Parent=nullptr;
     if(!Config.Post.IsEmpty()){
         Parent=LoadObject<UAnimBlueprint>(nullptr,*(Config.Post+TEXT(".")+FPackageName::GetShortName(Config.Post)));
@@ -592,10 +965,10 @@ int32 USPPanelCommandlet::Main(const FString& Params)
     UClass* WBP=nullptr;
     const bool LocalHasVisibilityFollowers=Config.Routes.IsValidIndex(Config.Local) && !Config.Routes[Config.Local].VisibilityFollowers.IsEmpty();
     const bool HasVisibilityFollowers=Config.HasVisibilityFollowers();
-    if(!Config.HasControls() && (Config.HasDynamics() || HasVisibilityFollowers)){
+    if(!Config.HasPanel() && (Config.HasDynamics() || HasVisibilityFollowers)){
         WBP=SPBuildPanel();
         if(!WBP)return 5;
-    }else if(Config.HasControls()){
+    }else if(Config.HasPanel()){
         WBP=Config.ReuseWidget?LoadClass<UUserWidget>(nullptr,*(Config.Widget+TEXT(".WBP_Cloak_C"))):SPBuildPanel();
         if(!WBP||(!Config.ReuseWidget&&!SPBuildDisk(WBP)))return 5;
     }

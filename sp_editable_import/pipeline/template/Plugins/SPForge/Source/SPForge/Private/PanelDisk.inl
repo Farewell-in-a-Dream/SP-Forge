@@ -42,7 +42,14 @@ void Attach(UWidgetBlueprint* BP){
         auto* Still=G.Math(TEXT("Not_PreBool"),G.Get(TEXT("bIsMovingPanel"),1,3),2,3);
         auto* Needs=G.Math(TEXT("BooleanOR"),G.Get(Changed,3,1),4,1,G.Math(TEXT("BooleanAND"),Moved,3,2,Still));
         auto* Dirty=G.Branch(Entry->FindPinChecked(UEdGraphSchema_K2::PN_Then),G.Math(TEXT("BooleanAND"),G.Get(Ready,4,2),5,1,Needs),6,0);
-        auto* Flow=G.Set(Dirty->GetThenPin(),Changed,7,0,nullptr,TEXT("false"));
+        // Keep the displayed weight live, but persist once when capture ends.
+        auto* Commit=Dirty->GetThenPin();
+        int32 BlockY=4;
+        for(const auto& M:SPSettings().MorphControls)if(M.Mode!=TEXT("FOLLOW")){
+            Commit=G.Branch(Commit,G.Get(M.Holding(),5,BlockY),6,BlockY)->GetElsePin();
+            BlockY+=2;
+        }
+        auto* Flow=G.Set(Commit,Changed,7,0,nullptr,TEXT("false"));
         Flow=G.Set(Flow,Last,8,0,G.Get(Offset,8,1));
         Flow=G.Set(Flow,Writing,9,0,nullptr,TEXT("true"));
         Flow=G.Invoke(Flow,TEXT("SPDisk"),10,0);
@@ -64,7 +71,14 @@ bool Build(UClass* PanelClass){
     FEdGraphPinType Flag;Flag.PinCategory=UEdGraphSchema_K2::PC_Boolean;
     FEdGraphPinType Vec;Vec.PinCategory=UEdGraphSchema_K2::PC_Struct;Vec.PinSubCategoryObject=TBaseStructure<FVector2D>::Get();
     FEdGraphPinType Number;Number.PinCategory=UEdGraphSchema_K2::PC_Int;
+    FEdGraphPinType Float;Float.PinCategory=UEdGraphSchema_K2::PC_Real;Float.PinSubCategory=UEdGraphSchema_K2::PC_Float;
     for(const auto& C:S.Controls)if(!FBlueprintEditorUtils::AddMemberVariable(Options,C.SaveField,C.Indexed()?Number:Flag))return false;
+    for(const auto& M:S.MorphControls){
+        if(M.Mode!=TEXT("FOLLOW") &&
+           (!FBlueprintEditorUtils::AddMemberVariable(Options,M.ValueSave,Float)||
+            !FBlueprintEditorUtils::AddMemberVariable(Options,M.SpeedSave,Float)||
+            !FBlueprintEditorUtils::AddMemberVariable(Options,M.PlayingSave,Flag)))return false;
+    }
     if(!FBlueprintEditorUtils::AddMemberVariable(Options,Saved,Vec)||!Compile(Options))return false;
     UClass* Data=Options->GeneratedClass.Get();
     auto* Helper=CastChecked<UWidgetBlueprint>(FKismetEditorUtilities::CreateBlueprint(UUserWidget::StaticClass(),CreatePackage(*S.Helper()),
@@ -96,10 +110,19 @@ bool Build(UClass* PanelClass){
             G.Link(Value,Limit->FindPinChecked(TEXT("Value")));G.Default(Limit,TEXT("Min"),TEXT("0"));
             G.Default(Limit,TEXT("Max"),*FString::FromInt(Control->Count()-1));Value=Limit->GetReturnValuePin();
         }
+        if(const auto* Morph=S.MorphControls.FindByPredicate([&](const auto& M){return M.ValueSave==Field||M.SpeedSave==Field;})){
+            auto* Limit=G.Call(UKismetMathLibrary::StaticClass(),TEXT("FClamp"),X,7);
+            G.Link(Value,Limit->FindPinChecked(TEXT("Value")));
+            G.Default(Limit,TEXT("Min"),Morph->SpeedSave==Field?TEXT("0.1"):TEXT("0"));
+            G.Default(Limit,TEXT("Max"),Morph->SpeedSave==Field?TEXT("2"):TEXT("1"));Value=Limit->GetReturnValuePin();
+        }
         A=G.External(A,UI,PanelClass,Local,Value,X,4);
         B=G.External(B,Write->GetCastResultPin(),Data,Field,G.Read(UI,PanelClass,Local,X,1),X,0);++X;
     };
     Transfer(Offset,Saved);for(const auto& C:S.Controls)Transfer(C.Hidden,C.SaveField);
+    for(const auto& M:S.MorphControls)if(M.Mode!=TEXT("FOLLOW")){
+        Transfer(M.ValueState,M.ValueSave);Transfer(M.SpeedState,M.SpeedSave);Transfer(M.PlayingState,M.PlayingSave);
+    }
     G.External(A,UI,PanelClass,Failed,nullptr,X+1,4,TEXT("false"));
     auto* Save=G.Call(UGameplayStatics::StaticClass(),TEXT("SaveGameToSlot"),X+1,0);
     G.Link(Write->GetCastResultPin(),Save->FindPinChecked(TEXT("SaveGameObject")));G.Default(Save,TEXT("SlotName"),*S.SaveSlot());

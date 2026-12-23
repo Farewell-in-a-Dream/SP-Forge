@@ -29,8 +29,10 @@ namespace SPF { bool Save(UObject* Obj); }
 #include "K2Node_DynamicCast.h"
 #include "Blueprint/WidgetLayoutLibrary.h"
 #include "Blueprint/UserWidget.h"
+#include "Components/CheckBox.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/Slider.h"
 #include "Components/TextBlock.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraphSchema_K2.h"
@@ -405,6 +407,8 @@ UEdGraphPin* ClosePanel(FPanelGraph& G, UK2Node_ExecutionSequence* Flow, int32 C
     UEdGraphPin* Cleared = G.Set(Flow->GetThenPinGivenIndex(1), CursorController, Col + 1, Row + 2);
     Cleared = G.Set(Cleared,TEXT("bIsMovingPanel"),Col,Row+4,nullptr,TEXT("false"));
     Cleared = G.Set(Cleared,TEXT("bSPDragReady"),Col+1,Row+4,nullptr,TEXT("false"));
+    for(const auto& M:SPSettings().MorphControls)if(M.Mode!=TEXT("FOLLOW"))
+        Cleared=G.Set(Cleared,M.Holding(),Col+2,Row+4,nullptr,TEXT("false"));
     UK2Node_ExecutionSequence* Finish = G.Sequence(Cleared, Col + 2, Row + 2);
     UEdGraphPin* Border = G.Get(Panel, Col + 2, Row + 3);
     UK2Node_IfThenElse* HasBorder = G.Branch(Finish->GetThenPinGivenIndex(0),
@@ -491,17 +495,164 @@ void RefreshOutfits(FPanelGraph& G,UEdGraphPin* In){
             G.Link(Value,Set->FindPinChecked(TEXT("InText")));Flow=G.Run(Flow,Set);Y+=C.Count()+2;
         }
     }
+    for(int32 MorphIndex=0;MorphIndex<SPSettings().MorphControls.Num();++MorphIndex){
+        const auto& M=SPSettings().MorphControls[MorphIndex];
+        if(M.Mode==TEXT("FOLLOW"))continue;
+        auto* Slider=G.Get(M.SliderWidget,16,Y+1);
+        UEdGraphPin* Value=G.Get(M.Mode==TEXT("ANIMATED")?M.SpeedState:M.ValueState,17,Y+1);
+        auto* Number=G.Call(UKismetTextLibrary::StaticClass(),TEXT("Conv_DoubleToText"),18,Y+1);
+        G.Link(Value,Number->FindPinChecked(TEXT("Value")));
+        G.Default(Number,TEXT("MaximumFractionalDigits"),TEXT("2"));
+        auto* StatusText=G.Call(UTextBlock::StaticClass(),TEXT("SetText"),20,Y,G.Get(M.Status,17,Y+1));
+        G.Link(Number->GetReturnValuePin(),StatusText->FindPinChecked(TEXT("InText")));
+        Flow=G.Run(Flow,StatusText);
+        if(M.Mode==TEXT("ANIMATED")){
+            Value=G.Math(TEXT("Divide_DoubleDouble"),G.Math(TEXT("Subtract_DoubleDouble"),Value,18,Y+1,nullptr,TEXT("0.1")),19,Y+1,nullptr,TEXT("1.9"));
+        }
+        auto* Set=G.Call(USlider::StaticClass(),TEXT("SetValue"),20,Y,Slider);
+        G.Link(Value,Set->FindPinChecked(TEXT("InValue")));Flow=G.Run(Flow,Set);Y+=2;
+        if(M.Mode==TEXT("ANIMATED")){
+            auto* Play=G.Get(M.PlayButton,16,Y+1);
+            auto* Checked=G.Call(UCheckBox::StaticClass(),TEXT("SetIsChecked"),20,Y,Play);
+            G.Link(G.Get(M.PlayingState,17,Y+1),Checked->FindPinChecked(TEXT("InIsChecked")));
+            Flow=G.Run(Flow,Checked);Y+=2;
+            auto* Caption=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectText"),18,Y);
+            G.Link(G.Get(M.PlayingState,17,Y+1),Caption->FindPinChecked(TEXT("bPickA")));
+            G.DefaultText(Caption,TEXT("A"),TEXT("PAUSE"));G.DefaultText(Caption,TEXT("B"),TEXT("PLAY"));
+            const FName CaptionName(*FString::Printf(TEXT("SPMorphPlayLabel_%d"),MorphIndex));
+            auto* DrawText=G.Call(UTextBlock::StaticClass(),TEXT("SetText"),20,Y,G.Get(CaptionName,17,Y+1));
+            G.Link(Caption->GetReturnValuePin(),DrawText->FindPinChecked(TEXT("InText")));
+            Flow=G.Run(Flow,DrawText);
+        }
+    }
 }
 #include "PreviewSync.inl"
 #include "FollowEntry.inl"
 #include "PanelDisk.inl"
 
+// Project desktop coordinates into the actual, possibly translated and DPI-scaled
+// UMG track. No viewport state or input mode is changed by the controls.
+void InstallMorphTracks(UWidgetBlueprint* BP){
+    for(const auto& M:SPSettings().MorphControls){
+        if(M.Mode==TEXT("FOLLOW"))continue;
+        auto* Entry=SPFunction(BP,M.Sample());
+        FPanelGraph G(Entry->GetGraph());
+        auto* Root=G.Get(Panel,0,2);
+        auto* Open=G.Call(UWidget::StaticClass(),TEXT("IsVisible"),1,2,Root);
+        auto* Free=G.Math(TEXT("Not_PreBool"),G.Get(TEXT("bIsMovingPanel"),0,4),1,4);
+        auto* Guard=G.Branch(Entry->FindPinChecked(UEdGraphSchema_K2::PN_Then),
+            G.Math(TEXT("BooleanAND"),Free,2,3,Open->GetReturnValuePin()),3,0);
+        auto* Track=G.Get(M.Track(),3,2);
+        auto* Geometry=G.Call(UWidget::StaticClass(),TEXT("GetTickSpaceGeometry"),4,2,Track);
+        auto* Size=G.Call(USlateBlueprintLibrary::StaticClass(),TEXT("GetLocalSize"),5,2);
+        G.Link(Geometry->GetReturnValuePin(),Size->FindPinChecked(TEXT("Geometry")));
+        auto SplitX=[&](UEdGraphPin* Vector,int X,int Y){
+            auto* Split=G.Call(UKismetMathLibrary::StaticClass(),TEXT("BreakVector2D"),X,Y);
+            G.Link(Vector,Split->FindPinChecked(TEXT("InVec")));
+            return Split->FindPinChecked(TEXT("X"));
+        };
+        auto* Width=SplitX(Size->GetReturnValuePin(),6,2);
+        auto* Ready=G.Branch(Guard->GetThenPin(),G.Math(TEXT("Greater_DoubleDouble"),Width,7,2,nullptr,TEXT("12")),8,0);
+        auto* Cursor=G.Call(UWidgetLayoutLibrary::StaticClass(),TEXT("GetMousePositionOnPlatform"),9,0);
+        auto* Read=G.Run(Ready->GetThenPin(),Cursor);
+        auto* Local=G.Call(USlateBlueprintLibrary::StaticClass(),TEXT("AbsoluteToLocal"),10,2);
+        G.Link(Geometry->GetReturnValuePin(),Local->FindPinChecked(TEXT("Geometry")));
+        G.Link(Cursor->GetReturnValuePin(),Local->FindPinChecked(TEXT("AbsoluteCoordinate")));
+        auto* Pos=SplitX(Local->GetReturnValuePin(),11,2);
+        auto* Travel=G.Math(TEXT("Subtract_DoubleDouble"),Width,12,4,nullptr,TEXT("10"));
+        auto* Shifted=G.Math(TEXT("Subtract_DoubleDouble"),Pos,12,2,nullptr,TEXT("5"));
+        auto* Ratio=G.Math(TEXT("Divide_DoubleDouble"),Shifted,13,2,Travel);
+        auto* Limit=G.Call(UKismetMathLibrary::StaticClass(),TEXT("FClamp"),14,2);
+        G.Link(Ratio,Limit->FindPinChecked(TEXT("Value")));
+        G.Default(Limit,TEXT("Min"),TEXT("0"));G.Default(Limit,TEXT("Max"),TEXT("1"));
+        auto* Value=Limit->GetReturnValuePin();
+        const bool Speed=M.Mode==TEXT("ANIMATED");
+        if(Speed)Value=G.Math(TEXT("Add_DoubleDouble"),
+            G.Math(TEXT("Multiply_DoubleDouble"),Value,15,2,nullptr,TEXT("1.9")),16,2,nullptr,TEXT("0.1"));
+        const FName State=Speed?M.SpeedState:M.ValueState;
+        auto* Different=G.Math(TEXT("NotEqual_DoubleDouble"),G.Get(State,16,4),17,2,Value);
+        auto* Write=G.Branch(Read,Different,18,0);
+        auto* Flow=G.Set(Write->GetThenPin(),State,19,0,Value);
+        Flow=G.Set(Flow,TEXT("SPRefresh"),20,0,nullptr,TEXT("true"));
+        G.Set(Flow,TEXT("bSPChanged"),21,0,nullptr,TEXT("true"));
+    }
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+}
+
+PPin MorphPredicate(FPanelGraph& G,const TArray<FSPMorphTest>& Tests,bool Invert,int X,int32& Row){
+    PPin All=nullptr;
+    for(const auto& Test:Tests){
+        PPin Pass=nullptr;
+        if(Test.Choice==INDEX_NONE){
+            Pass=G.Math(TEXT("Not_PreBool"),G.Get(Test.State,X,Row),X+1,Row);
+        }else{
+            Pass=G.Math(TEXT("EqualEqual_IntInt"),G.Get(Test.State,X,Row),X+1,Row,nullptr,*FString::FromInt(Test.Choice));
+        }
+        All=All?G.Math(TEXT("BooleanAND"),All,X+2,Row,Pass):Pass;
+        Row+=2;
+    }
+    if(!All){
+        auto* Always=G.Call(UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_IntInt"),X,Row);
+        G.Default(Always,TEXT("A"),TEXT("0"));G.Default(Always,TEXT("B"),TEXT("0"));
+        All=Always->GetReturnValuePin();
+        Row+=2;
+    }
+    if(Invert)All=G.Math(TEXT("Not_PreBool"),All,X+3,Row);
+    return All;
+}
+
+PPin AdvanceAnimatedMorphs(FPanelGraph& G,PPin In,PPin DeltaTime,int X,int Y){
+    TArray<const FSPMorphControl*> Animated;
+    for(const auto& Group:SPSettings().MorphControls)if(Group.Mode==TEXT("ANIMATED"))Animated.Add(&Group);
+    if(Animated.IsEmpty())return In;
+    auto* Seq=G.Sequence(In,X,Y);
+    while(!Seq->GetThenPinGivenIndex(Animated.Num()))Seq->AddInputPin();
+    int32 Row=Y+4;
+    for(int32 Idx=0;Idx<Animated.Num();++Idx){
+        const auto& Group=*Animated[Idx];
+        PPin Any=nullptr;
+        for(const int32 MemberIdx:Group.Members){
+            const auto& M=SPSettings().Morphs[MemberIdx];
+            PPin Allowed=MorphPredicate(G,M.ConditionTests,M.ConditionInvert,X+1,Row);
+            Any=Any?G.Math(TEXT("BooleanOR"),Any,X+5,Row,Allowed):Allowed;
+            Row+=2;
+        }
+        if(!Any)continue;
+        auto* Enabled=G.Math(TEXT("BooleanAND"),G.Get(Group.PlayingState,X+5,Row),X+6,Row,Any);
+        auto* Playing=G.Branch(Seq->GetThenPinGivenIndex(Idx),Enabled,X+7,Row);
+        auto* ClampDt=G.Call(UKismetMathLibrary::StaticClass(),TEXT("FClamp"),X+7,Row+2);
+        G.Link(DeltaTime,ClampDt->FindPinChecked(TEXT("Value")));
+        G.Default(ClampDt,TEXT("Min"),TEXT("0"));G.Default(ClampDt,TEXT("Max"),TEXT("0.1"));
+        auto* Advance=G.Math(TEXT("Multiply_DoubleDouble"),ClampDt->GetReturnValuePin(),X+8,Row+2,G.Get(Group.SpeedState,X+7,Row+3));
+        auto* Directed=G.Math(TEXT("Multiply_DoubleDouble"),Advance,X+9,Row+2,G.Get(Group.DirectionState,X+8,Row+3));
+        auto* Next=G.Math(TEXT("Add_DoubleDouble"),G.Get(Group.ValueState,X+9,Row+3),X+10,Row+2,Directed);
+        auto* ClampVal=G.Call(UKismetMathLibrary::StaticClass(),TEXT("FClamp"),X+11,Row+2);
+        G.Link(Next,ClampVal->FindPinChecked(TEXT("Value")));
+        G.Default(ClampVal,TEXT("Min"),TEXT("0"));G.Default(ClampVal,TEXT("Max"),TEXT("1"));
+        auto* Saved=G.Set(Playing->GetThenPin(),Group.ValueState,X+12,Row,ClampVal->GetReturnValuePin());
+        auto* Top=G.Math(TEXT("GreaterEqual_DoubleDouble"),G.Get(Group.ValueState,X+12,Row+2),X+13,Row+2,nullptr,TEXT("1"));
+        auto* Bottom=G.Math(TEXT("LessEqual_DoubleDouble"),G.Get(Group.ValueState,X+12,Row+3),X+13,Row+3,nullptr,TEXT("0"));
+        auto* Positive=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectFloat"),X+14,Row+3);
+        G.Default(Positive,TEXT("A"),TEXT("1"));
+        G.Link(G.Get(Group.DirectionState,X+13,Row+4),Positive->FindPinChecked(TEXT("B")));
+        G.Link(Bottom,Positive->FindPinChecked(TEXT("bPickA")));
+        auto* DirNext=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectFloat"),X+15,Row+2);
+        G.Default(DirNext,TEXT("A"),TEXT("-1"));
+        G.Link(Positive->GetReturnValuePin(),DirNext->FindPinChecked(TEXT("B")));
+        G.Link(Top,DirNext->FindPinChecked(TEXT("bPickA")));
+        G.Set(Saved,Group.DirectionState,X+16,Row,DirNext->GetReturnValuePin());
+        Row+=6;
+    }
+    return Seq->GetThenPinGivenIndex(Animated.Num());
+}
+
 void AddTick(FPanelGraph& G)
 {
     UEdGraphPin* Tick = G.Event(TEXT("Tick"), 0);
+    UEdGraphPin* DeltaTime = Tick->GetOwningNode()->FindPinChecked(TEXT("InDeltaTime"));
     auto* Geometry=G.Call(USlateBlueprintLibrary::StaticClass(),TEXT("GetLocalSize"),-21,2);
     G.Link(Tick->GetOwningNode()->FindPinChecked(TEXT("MyGeometry")),Geometry->FindPinChecked(TEXT("Geometry")));
-    if(HasMotion())Tick=MotionTick(G,Tick);
+    if(HasPeerWake())Tick=MotionTick(G,Tick);
     Tick=G.Set(Tick,TEXT("SPLocalSize"),-20,0,Geometry->GetReturnValuePin());
     // Give a team rebuild a short, bounded gap with no input owner. Do not
     // run a full world search every tick while no recently rendered peer exists.
@@ -568,7 +719,9 @@ void AddTick(FPanelGraph& G)
 
     UEdGraphPin* Controller = G.Call(UWidget::StaticClass(), TEXT("GetOwningPlayer"), 5, 2)->GetReturnValuePin();
     UEdGraphPin* Border = G.Get(Panel, 5, 3);
-    UEdGraphPin* Text = G.Get(SPSettings().Controls[0].Status, 5, 4);
+    UEdGraphPin* Text = SPSettings().Controls.IsEmpty()
+        ? G.Get(SPSettings().MorphControls[0].LabelWidget, 5, 4)
+        : G.Get(SPSettings().Controls[0].Status, 5, 4);
     UEdGraphPin* HasWidgets = G.Math(TEXT("BooleanAND"), G.Valid(Border, 6, 3), 7, 3, G.Valid(Text, 6, 4));
     UEdGraphPin* Ready = G.Math(TEXT("BooleanAND"), G.Valid(Controller, 6, 2), 8, 2, HasWidgets);
     UK2Node_IfThenElse* HasOwnerAndWidgets = G.Branch(HasCloak->GetThenPin(), Ready, 9, 0);
@@ -581,10 +734,17 @@ void AddTick(FPanelGraph& G)
     auto* Silent=ClearRequests(G,ClosePanel(G,Stop,0,22),7,22);
     Silent=G.Set(Silent,TEXT("bSPPendingOpen"),8,22,nullptr,TEXT("false"));
     Silent=G.Set(Silent,F8WasDown,9,22,KeyDown(G,Controller,*SPSettings().PanelKey,10,24));
-    for(int J=0;J<SPSettings().Routes.Num();++J)Silent=G.Set(Silent,SPPeer(J),9+J,22);
+    for(int J=0;J<SPSettings().Routes.Num();++J){
+        auto* Drain=G.Sequence(Silent,9+J,22);
+        auto* Incoming=G.Get(SPPeer(J),9+J,24);
+        auto* HasIncoming=G.Branch(Drain->GetThenPinGivenIndex(0),G.Valid(Incoming,9+J,25),10+J,24);
+        Remember(G,HasIncoming->GetThenPin(),Incoming,11+J,25,false);
+        Silent=G.Set(Drain->GetThenPinGivenIndex(1),SPPeer(J),10+J,22);
+    }
     auto* Matches=G.Branch(Silent,G.Array(TEXT("Array_IsNotEmpty"),Hits,10,23)->GetReturnValuePin(),11,22);
     auto* Visual=G.Invoke(Matches->GetThenPin(),TEXT("SPRestore"),12,22);
     for(const auto& C:SPSettings().Controls)if(C.Palette())Visual=G.Invoke(Visual,C.Pick,13,22);
+    Visual=AdvanceAnimatedMorphs(G,Visual,DeltaTime,13,30);
     Visual=G.Invoke(Visual,ApplyName,14,22);
     Visual=G.Run(Visual,G.Array(TEXT("Array_Clear"),Hits,15,22));
     Visual=G.Set(Visual,TEXT("SPMisses"),16,22,nullptr,TEXT("0"));
@@ -642,6 +802,12 @@ void AddTick(FPanelGraph& G)
         }
         RefreshStatus(C,G,Flow,Mesh,G.Get(C.Status,X,R+2),X,R);
     }
+    for(const auto& M:Settings.MorphControls)if(M.Mode!=TEXT("FOLLOW")){
+        Actions->AddInputPin();
+        const int32 R=18+BranchIndex*5;
+        auto* Held=G.Branch(Actions->GetThenPinGivenIndex(BranchIndex++),G.Get(M.Holding(),11,R+1),12,R);
+        G.Invoke(Held->GetThenPin(),M.Sample(),13,R);
+    }
     // Only sample viewport-local mouse coordinates while the title grip owns the press.
     auto* Moving=G.Branch(Actions->GetThenPinGivenIndex(BranchIndex),G.Get(TEXT("bIsMovingPanel"),10,-12),11,-12);
     G.Set(Moving->GetElsePin(),TEXT("bSPDragReady"),12,-11,nullptr,TEXT("false"));
@@ -684,10 +850,11 @@ void AddTick(FPanelGraph& G)
     G.Set(ClearRequests(G, Bookkeeping, 13, 12),TEXT("bSPPendingOpen"),14,12,nullptr,TEXT("false"));
     auto* Final=G.Invoke(HandleInput->GetThenPinGivenIndex(3),TEXT("SPFitPanel"),12,50);
     for(const auto& C:Settings.Controls)if(C.Palette())Final=G.Invoke(Final,C.Pick,12,53);
-    if(Settings.HasOutfits()){
+    if(Settings.HasOutfits()||!Settings.MorphControls.IsEmpty()){
         auto* UI=G.Sequence(Final,12,55);
         RefreshOutfits(G,UI->GetThenPinGivenIndex(0));Final=UI->GetThenPinGivenIndex(1);
     }
+    Final=AdvanceAnimatedMorphs(G,Final,DeltaTime,13,54);
     Final=G.Invoke(Final,TEXT("SPCommit"),13,50);UpdatePeers(G,Final,Border);
 }
 } // namespace
@@ -706,6 +873,11 @@ void SPAddPanelLogic(UWidgetBlueprint* BP)
     AddVariable(BP, TargetMesh, USkeletalMeshComponent::StaticClass(), true);
     for(const auto& C:SPSettings().Controls) AddVariable(BP,C.Held);
     AddVariable(BP,TEXT("bSPDragReady"));
+    for(const auto& M:SPSettings().MorphControls)if(M.Mode!=TEXT("FOLLOW"))AddVariable(BP,M.Holding());
+    FEdGraphPinType DoubleType;DoubleType.PinCategory=UEdGraphSchema_K2::PC_Real;DoubleType.PinSubCategory=UEdGraphSchema_K2::PC_Double;
+    for(const auto& M:SPSettings().MorphControls)if(M.Mode==TEXT("ANIMATED")){
+        FBlueprintEditorUtils::AddMemberVariable(BP,M.DirectionState,DoubleType,TEXT("1"));
+    }
     if(!SPSettings().Background.IsEmpty())AddVariable(BP,TEXT("bSPArtRequested"));
     FEdGraphPinType Vec;Vec.PinCategory=UEdGraphSchema_K2::PC_Struct;Vec.PinSubCategoryObject=TBaseStructure<FVector2D>::Get();
     FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPPrev"),Vec);
@@ -722,7 +894,7 @@ void SPAddPanelLogic(UWidgetBlueprint* BP)
         BP->NewVariables[FBlueprintEditorUtils::FindNewVariableIndex(BP,Key)].PropertyFlags|=CPF_Transient;
     }
     AddVariable(BP,DirtyName);
-    Palette::Install(BP);InstallPeers(BP);InstallPanelBounds(BP);Disk::Attach(BP);
+    Palette::Install(BP);InstallPeers(BP);InstallPanelBounds(BP);Disk::Attach(BP);InstallMorphTracks(BP);
     Graph->Modify();
     FPanelGraph G(Graph);
     AddTick(G);
@@ -750,7 +922,7 @@ void SPAddPanelLogic(UWidgetBlueprint* BP)
     Finish=G.Run(Finish,G.Array(TEXT("Array_Clear"),G.Get(TEXT("SPStageActors"),12,-6),13,-7));
     Finish=G.Set(Finish,TEXT("SPIdle"),14,-7,nullptr,TEXT("0"));
     Finish=G.Set(Finish,TEXT("SPMisses"),15,-7,nullptr,TEXT("0"));
-    if(HasMotion())Finish=ClearMotion(G,Finish);
+    if(HasPeerWake())Finish=ClearMotion(G,Finish);
     ClearPartSearch(G,Finish,16,-7);
 
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);

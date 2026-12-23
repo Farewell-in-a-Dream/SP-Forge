@@ -63,15 +63,30 @@ PPin MatchesRoute(FPanelGraph& G,PPin Mesh,const FSPRoute& R,int X,int Y){
         Allowed=Allowed?G.Math(TEXT("BooleanOR"),Allowed,X+3,Y+2+I,Ok):Ok;++I;
     }
     // A runtime duplicate can be renamed. Accept it only with the mod-specific
-    // generated slot AND all original / added names at their exact indices.
+    // generated slot AND sampled/all original + added names at their exact indices.
     const auto& Names=R.SlotNames;
-    if((R.First==INDEX_NONE || !SPSettings().FirstBinding(R).Palette()) && Names.Num()<=32){
+    if((R.First==INDEX_NONE || !SPSettings().FirstBinding(R).Palette()) && !Names.IsEmpty()){
+        TArray<int32> SampleSlots;
+        if(Names.Num()<=32){
+            for(int32 J=0;J<Names.Num();++J)SampleSlots.Add(J);
+        }else{
+            auto AddSlot=[&](int32 Idx){if(Idx>=0 && Idx<Names.Num())SampleSlots.AddUnique(Idx);};
+            AddSlot(0);
+            AddSlot(SlotIndex);
+            AddSlot(R.ReferenceSlotIndex);
+            AddSlot(Names.Num()-1);
+            const int32 Steps=32-SampleSlots.Num();
+            for(int32 K=1;K<=Steps;++K)AddSlot((K*(Names.Num()-1))/(Steps+1));
+            for(int32 J=0;J<Names.Num() && SampleSlots.Num()<32;++J)AddSlot(J);
+            SampleSlots.Sort();
+        }
         auto* Same=G.Math(TEXT("EqualEqual_IntInt"),G.Call(UPrimitiveComponent::StaticClass(),TEXT("GetNumMaterials"),X,Y+6,Mesh)->GetReturnValuePin(),X+1,Y+6,nullptr,*FString::FromInt(Names.Num()));
-        for(int J=0;J<Names.Num();++J){
-            auto* Look=G.Call(UPrimitiveComponent::StaticClass(),TEXT("GetMaterialIndex"),X,Y+7+J,Mesh);
+        for(int32 SIdx=0;SIdx<SampleSlots.Num();++SIdx){
+            const int32 J=SampleSlots[SIdx];
+            auto* Look=G.Call(UPrimitiveComponent::StaticClass(),TEXT("GetMaterialIndex"),X,Y+7+SIdx,Mesh);
             G.Default(Look,TEXT("MaterialSlotName"),*Names[J]);
-            auto* Exact=G.Math(TEXT("EqualEqual_IntInt"),Look->GetReturnValuePin(),X+1,Y+7+J,nullptr,*FString::FromInt(J));
-            Same=G.Math(TEXT("BooleanAND"),Same,X+2,Y+7+J,Exact);
+            auto* Exact=G.Math(TEXT("EqualEqual_IntInt"),Look->GetReturnValuePin(),X+1,Y+7+SIdx,nullptr,*FString::FromInt(J));
+            Same=G.Math(TEXT("BooleanAND"),Same,X+2,Y+7+SIdx,Exact);
         }
         Allowed=G.Math(TEXT("BooleanOR"),Allowed,X+3,Y+5,Same);
     }
@@ -83,7 +98,7 @@ PPin Eligible(FPanelGraph& G,PPin Mesh,int X,int Y,bool OwnerOnly=true){
         if(OwnerOnly && R.HostClass.IsEmpty())continue;
         auto* Hit=MatchesRoute(G,Mesh,R,X,Y);
         Any=Any?G.Math(TEXT("BooleanOR"),Any,X+5,Y,Hit):Hit;
-        Y+=R.SlotNames.Num()+10;
+        Y+=FMath::Min(R.SlotNames.Num(),32)+10;
     }
     return Any;
 }
@@ -136,8 +151,27 @@ void Remember(FPanelGraph& G,PPin In,PPin Mesh,int X,int Y,bool AdditionalPart=f
     G.Set(Active,TEXT("SPPreferred"),X+18,Y,Add->GetReturnValuePin());
 }
 
-// Physics discovery must not depend on a switch, a material slot or an input owner.
-bool HasMotion(){return SPSettings().HasDynamics();}
+// Physics & bone-driven morph discovery must not depend on a switch or an input owner.
+bool HasMorphMotion(){
+    return SPSettings().Morphs.ContainsByPredicate([](const FSPMorph& M){return !M.Bones.IsEmpty();});
+}
+bool HasMotion(){return SPSettings().HasDynamics() || HasMorphMotion();}
+bool RouteHasMotion(int32 J){
+    return (J==SPSettings().Local && SPSettings().HasDynamics()) ||
+        SPSettings().Morphs.ContainsByPredicate([&](const FSPMorph& M){return M.Route==J && !M.Bones.IsEmpty();});
+}
+bool HasPeerWake(){
+    return HasMotion() || SPSettings().HasPanel();
+}
+bool RouteCanWake(int32 J){
+    return !SPSettings().Routes[J].HostClass.IsEmpty() &&
+        (RouteHasMotion(J) || SPSettings().HasPanel());
+}
+FName RouteProbeBone(int32 J){
+    if(J==SPSettings().Local && SPSettings().HasDynamics())return SPSettings().Dynamics[0].Bones[0];
+    for(const auto& M:SPSettings().Morphs)if(M.Route==J && !M.Bones.IsEmpty())return M.Bones[0].Bone;
+    return NAME_None;
+}
 bool HasVisibilitySync(){return SPSettings().HasVisibilityFollowers();}
 // A team roster preview may have neither a ticking animation nor a post process.
 // Match the actual mesh and both slot names before touching one section.
@@ -186,12 +220,12 @@ void RememberActorMeshes(FPanelGraph& G,PPin In,PPin Actor,int X,int Y,bool Addi
     EachPeer(G,Stored,G.Get(TEXT("SPComponents"),X+1,Y-2),TEXT("SPCompI"),X+2,Y,[&](PPin Step,PPin Item){
         auto* As=G.AsMesh(Step,Item,X+8,Y);
         auto* Start=As->GetValidCastPin();
-        if(HasMotion() || HasVisibilitySync()){
+        if(HasPeerWake() || HasVisibilitySync()){
             auto* Check=G.Invoke(Start,TEXT("SPInspectMotion"),X+9,Y-4);
             G.Link(As->GetCastResultPin(),Check->GetOwningNode()->FindPinChecked(TEXT("BodyComponent")));
             Start=Check;
         }
-        if(SPSettings().HasControls())Remember(G,Start,As->GetCastResultPin(),X+9,Y,AdditionalPart);
+        if(SPSettings().HasPanel())Remember(G,Start,As->GetCastResultPin(),X+9,Y,AdditionalPart);
     });
 }
 
@@ -309,45 +343,64 @@ PPin MotionKey(FPanelGraph& G,PPin Mesh,int X,int Y){
     auto* Key=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("GetPathName"),X,Y);
     G.Link(Mesh,Key->FindPinChecked(TEXT("Object")));return Key->GetReturnValuePin();
 }
-void MotionPreview(FPanelGraph& G,PPin In,PPin Mesh,PPin ClassOK){
+// Promote VisibilityBasedAnimTickOption to AlwaysTickPoseAndRefreshBones only when
+// required: CharShow SceneCapture (no LastRenderTime), throttled budgeted AnimBP
+// components (!IsComponentTickEnabled && HasBPAnim), or restricted montage/render-only
+// tick policies (> AlwaysTickPose). Normal gameplay pawns on AlwaysTickPose stay untouched.
+PPin PromoteAnimTick(FPanelGraph& G,PPin In,PPin Mesh,PPin TickEnabledPin,PPin HasBPAnimPin,int X,int Y){
+    auto* Dispatch=G.Sequence(In,X,Y);
+    auto* Owner=G.Call(UActorComponent::StaticClass(),TEXT("GetOwner"),X-4,Y-2,Mesh)->GetReturnValuePin();
+    auto* Class=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),X-3,Y-2);
+    G.Link(Owner,Class->FindPinChecked(TEXT("Object")));
+    auto* SoftClass=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_ClassToSoftClassReference"),X-2,Y-3);
+    G.Link(Class->GetReturnValuePin(),SoftClass->FindPinChecked(TEXT("Class")));
+    auto* Name=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToString"),X-2,Y-2);
+    G.Link(SoftClass->GetReturnValuePin(),Name->FindPinChecked(TEXT("SoftClassReference")));
+    auto* Showcase=G.Call(UKismetStringLibrary::StaticClass(),TEXT("StartsWith"),X-1,Y-2);
+    G.Link(Name->GetReturnValuePin(),Showcase->FindPinChecked(TEXT("SourceString")));
+    G.Default(Showcase,TEXT("InPrefix"),TEXT("/Game/ArtRes/LevelSequenceRes/CharShow/BP_CharShow/"));
+    auto* Budgeted=G.Math(TEXT("BooleanAND"),G.Math(TEXT("Not_PreBool"),TickEnabledPin,X-2,Y-4),X-1,Y-4,HasBPAnimPin);
+    auto* CurOpt=G.Read(Mesh,USkinnedMeshComponent::StaticClass(),TEXT("VisibilityBasedAnimTickOption"),X-2,Y-5);
+    auto* Restricted=G.Math(TEXT("Greater_ByteByte"),CurOpt,X-1,Y-5,nullptr,TEXT("1"));
+    auto* ShouldPromote=G.Math(TEXT("BooleanOR"),G.Math(TEXT("BooleanOR"),Showcase->GetReturnValuePin(),X,Y-3,Budgeted),X,Y-4,Restricted);
+    auto* OnlyNeeded=G.Branch(Dispatch->GetThenPinGivenIndex(0),ShouldPromote,X+1,Y-2);
+    G.WriteMember(OnlyNeeded->GetThenPin(),Mesh,USkinnedMeshComponent::StaticClass(),TEXT("VisibilityBasedAnimTickOption"),X+2,Y-2,TEXT("AlwaysTickPoseAndRefreshBones"));
+    return Dispatch->GetThenPinGivenIndex(1);
+}
+void MotionPreview(FPanelGraph& G,PPin In,PPin Mesh,PPin ClassOK,bool bForceAnimTick){
     auto* SK=USkeletalMeshComponent::StaticClass();
     auto* Tick=G.Call(UActorComponent::StaticClass(),TEXT("IsComponentTickEnabled"),42,91,Mesh);
     if(Tick->GetExecPin())In=G.Run(In,Tick);
+    auto* MainAnim=G.Call(SK,TEXT("GetAnimInstance"),42,89,Mesh);
+    if(MainAnim->GetExecPin())In=G.Run(In,MainAnim);
+    auto* AnimMode=G.Call(SK,TEXT("GetAnimationMode"),42,90,Mesh);
+    auto* IsAnimBP=G.Math(TEXT("EqualEqual_ByteByte"),AnimMode->GetReturnValuePin(),43,90,nullptr,TEXT("0"));
+    auto* HasBPAnim=G.Math(TEXT("BooleanAND"),G.Valid(MainAnim->GetReturnValuePin(),43,89),44,89,IsAnimBP);
+    auto* TickOrAnim=G.Math(TEXT("BooleanOR"),Tick->GetReturnValuePin(),44,91,HasBPAnim);
     auto* Disabled=G.Call(SK,TEXT("GetDisablePostProcessBlueprint"),42,92,Mesh);
     if(Disabled->GetExecPin())In=G.Run(In,Disabled);
+    auto* Post0=G.Call(SK,TEXT("GetPostProcessInstance"),42,96,Mesh);
+    if(Post0->GetExecPin())In=G.Run(In,Post0);
     auto* Paused=G.Read(Mesh,SK,TEXT("bPauseAnims"),42,93);
     auto* NoUpdate=G.Read(Mesh,SK,TEXT("bNoSkeletonUpdate"),42,94);
     auto* Follow=G.Valid(G.Read(Mesh,USkinnedMeshComponent::StaticClass(),TEXT("LeaderPoseComponent"),42,95),43,95);
     auto* Off=Disabled->GetReturnValuePin();
+    auto* NoPP=G.Math(TEXT("Not_PreBool"),G.Valid(Post0->GetReturnValuePin(),43,96),44,96);
+    auto* NeedsWake=G.Math(TEXT("BooleanOR"),Off,45,92,NoPP);
     auto* Path=MotionKey(G,Mesh,42,98);
     auto* Attempts=G.Get(TEXT("SPMotionPaths"),42,99);
     auto* Seen=G.Array(TEXT("Array_Contains"),Attempts,44,99);
     G.Link(Path,Seen->FindPinChecked(TEXT("ItemToFind")));
     // Never tick or reparent a follower. A native setter can re-initialize an existing instance.
     auto* BaseOk=G.Branch(In,ClassOK,45,87)->GetThenPin();
-    BaseOk=G.Branch(BaseOk,Tick->GetReturnValuePin(),46,87)->GetThenPin();
+    BaseOk=G.Branch(BaseOk,TickOrAnim,46,87)->GetThenPin();
     BaseOk=G.Branch(BaseOk,Paused,47,87)->GetElsePin();
     BaseOk=G.Branch(BaseOk,NoUpdate,48,87)->GetElsePin();
     BaseOk=G.Branch(BaseOk,Follow,49,87)->GetElsePin();
-    if(HasMotion()){
-        // A CharShow SceneCapture may have no LastRenderTime. Keep normal gameplay
-        // and team actors on their own tick policies, even if they reuse this mesh.
-        auto* Dispatch=G.Sequence(BaseOk,50,80);
-        auto* Owner=G.Call(UActorComponent::StaticClass(),TEXT("GetOwner"),46,78,Mesh)->GetReturnValuePin();
-        auto* Class=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),47,78);
-        G.Link(Owner,Class->FindPinChecked(TEXT("Object")));
-        auto* SoftClass=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_ClassToSoftClassReference"),48,77);
-        G.Link(Class->GetReturnValuePin(),SoftClass->FindPinChecked(TEXT("Class")));
-        auto* Name=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToString"),48,78);
-        G.Link(SoftClass->GetReturnValuePin(),Name->FindPinChecked(TEXT("SoftClassReference")));
-        auto* Showcase=G.Call(UKismetStringLibrary::StaticClass(),TEXT("StartsWith"),49,78);
-        G.Link(Name->GetReturnValuePin(),Showcase->FindPinChecked(TEXT("SourceString")));
-        G.Default(Showcase,TEXT("InPrefix"),TEXT("/Game/ArtRes/LevelSequenceRes/CharShow/BP_CharShow/"));
-        auto* OnlyShow=G.Branch(Dispatch->GetThenPinGivenIndex(0),Showcase->GetReturnValuePin(),51,78);
-        G.WriteMember(OnlyShow->GetThenPin(),Mesh,USkinnedMeshComponent::StaticClass(),TEXT("VisibilityBasedAnimTickOption"),52,78,TEXT("AlwaysTickPoseAndRefreshBones"));
-        BaseOk=Dispatch->GetThenPinGivenIndex(1);
+    if(bForceAnimTick){
+        BaseOk=PromoteAnimTick(G,BaseOk,Mesh,Tick->GetReturnValuePin(),HasBPAnim,50,80);
     }
-    auto* Try=G.Branch(BaseOk,Off,50,87)->GetThenPin();
+    auto* Try=G.Branch(BaseOk,NeedsWake,50,87)->GetThenPin();
     Try=G.Branch(Try,Seen->GetReturnValuePin(),51,87)->GetElsePin();
     auto* Prior=G.Array(TEXT("Array_Contains"),G.Get(PriorMotion,43,101),44,101);
     G.Link(Path,Prior->FindPinChecked(TEXT("ItemToFind")));
@@ -356,10 +409,24 @@ void MotionPreview(FPanelGraph& G,PPin In,PPin Mesh,PPin ClassOK){
     Try=G.Branch(Try,G.Math(TEXT("Less_IntInt"),Len->GetReturnValuePin(),52,88,nullptr,TEXT("64")),53,87)->GetThenPin();
     auto* Add=G.Array(TEXT("Array_AddUnique"),Attempts,54,87);
     G.Link(Path,Add->FindPinChecked(TEXT("NewItem")));
-    auto* Enable=G.Call(SK,TEXT("SetDisablePostProcessBlueprint"),55,87,Mesh);
+    auto* Wake=G.Run(Try,Add);
+    auto* NeedInit=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetBoolPropertyByName"),55,85);
+    G.Link(Mesh,NeedInit->FindPinChecked(TEXT("Object")));
+    G.Default(NeedInit,TEXT("PropertyName"),TEXT("bNeedInitPostProcessAnimInstance"));
+    G.Default(NeedInit,TEXT("Value"),TEXT("true"));
+    Wake=G.Run(Wake,NeedInit);
+    auto* Enable=G.Call(SK,TEXT("SetDisablePostProcessBlueprint"),56,87,Mesh);
     G.Default(Enable,TEXT("bInDisablePostProcess"),TEXT("false"));
-    G.Run(G.Run(Try,Add),Enable);
-
+    Wake=G.Run(Wake,Enable);
+    auto* CurPP=G.Call(SK,TEXT("GetPostProcessInstance"),57,89,Mesh);
+    if(CurPP->GetExecPin())Wake=G.Run(Wake,CurPP);
+    auto* StillNull=G.Math(TEXT("Not_PreBool"),G.Valid(CurPP->GetReturnValuePin(),58,89),59,89);
+    auto* NeedSpawn=G.Math(TEXT("BooleanAND"),StillNull,59,87,IsAnimBP);
+    auto* SpawnBranch=G.Branch(Wake,NeedSpawn,60,87);
+    auto* Reinit=G.Call(SK,TEXT("SetAnimationMode"),61,87,Mesh);
+    G.Default(Reinit,TEXT("InAnimationMode"),TEXT("AnimationBlueprint"));
+    G.Default(Reinit,TEXT("bForceInitAnimScriptInstance"),TEXT("true"));
+    G.Run(SpawnBranch->GetThenPin(),Reinit);
 }
 
 // Two short windows avoid reinitializing every frame. Strings only, never an
@@ -378,7 +445,7 @@ PPin ClearMotion(FPanelGraph& G,PPin In){
     return G.Set(In,RotateAt,25,-10,nullptr,TEXT("0"));
 }
 void InstallMotion(UWidgetBlueprint* BP){
-    const bool Silent=SPSettings().Controls.IsEmpty();
+    const bool Silent=!SPSettings().HasPanel();
     FEdGraphPinType Type;
     auto Add=[&](FName Name){
         bool Added=FBlueprintEditorUtils::AddMemberVariable(BP,Name,Type);check(Added);
@@ -421,39 +488,60 @@ void InstallMotion(UWidgetBlueprint* BP){
             }
             SyncPreviewSkin(G,Sync,Mesh,Route,16,Row);
         }
-        if(!HasMotion()){
+        if(!HasPeerWake()){
             FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
             return;
         }
         if(Idx>=2)Checks->AddInputPin();
         In=Checks->GetThenPinGivenIndex(Idx);
     }
-    auto* Post=G.Call(SK,TEXT("GetPostProcessInstance"),6,1,Mesh);
-    if(Post->GetExecPin())In=G.Run(In,Post);
-    auto* Anim=Post->GetReturnValuePin();
-    In=G.Branch(In,G.Valid(Anim,7,1),8,0)->GetThenPin();
-    auto* Class=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),8,2);
-    G.Link(Anim,Class->FindPinChecked(TEXT("Object")));
-    auto* Path=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftClassPath"),7,5);
-    G.Default(Path,TEXT("PathString"),*(SPSettings().Host+TEXT(".ABP_CloakHost_C")));
-    auto* Soft=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassPathToSoftClassRef"),8,5);
-    G.Link(Path->GetReturnValuePin(),Soft->FindPinChecked(TEXT("SoftClassPath")));
-    auto* Resolve=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToClass"),9,5);
-    G.Link(Soft->GetReturnValuePin(),Resolve->FindPinChecked(TEXT("SoftClass")));
-    auto* Match=G.Call(UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_ClassClass"),10,3);
-    G.Link(Class->GetReturnValuePin(),Match->FindPinChecked(TEXT("A")));
-    G.Link(Resolve->GetReturnValuePin(),Match->FindPinChecked(TEXT("B")));
-    In=G.Branch(In,Match->GetReturnValuePin(),11,0)->GetThenPin();
-    auto* Bone=G.Call(USkinnedMeshComponent::StaticClass(),TEXT("GetBoneIndex"),12,2,Mesh);
-    G.Default(Bone,TEXT("BoneName"),*SPSettings().Dynamics[0].Bones[0].ToString());
-    if(Bone->GetExecPin())In=G.Run(In,Bone);
-    auto* HasBone=G.Math(TEXT("GreaterEqual_IntInt"),Bone->GetReturnValuePin(),13,2,nullptr,TEXT("0"));
-    In=G.Branch(In,HasBone,14,0)->GetThenPin();
-    if(Silent){
-        auto* Now=G.Call(UGameplayStatics::StaticClass(),TEXT("GetRealTimeSeconds"),15,3)->GetReturnValuePin();
-        In=G.Set(In,ExpireAt,16,0,G.Math(TEXT("Add_DoubleDouble"),Now,16,2,nullptr,TEXT("20.0")));
+    TArray<int32> MotionRoutes;
+    for(int32 J=0;J<SPSettings().Routes.Num();++J){
+        if(RouteCanWake(J))MotionRoutes.Add(J);
     }
-    MotionPreview(G,In,Mesh,Match->GetReturnValuePin());
+    if(!MotionRoutes.IsEmpty()){
+        auto* RouteSeq=G.Sequence(In,6,0);
+        for(int32 Idx=0;Idx<MotionRoutes.Num();++Idx){
+            if(Idx>=2)RouteSeq->AddInputPin();
+            const int32 J=MotionRoutes[Idx];
+            const auto& R=SPSettings().Routes[J];
+            const int32 Row=Idx*55;
+            PPin RFlow=RouteSeq->GetThenPinGivenIndex(Idx);
+            RFlow=G.Branch(RFlow,MatchesRoute(G,Mesh,R,8,Row),12,Row)->GetThenPin();
+            const FName ProbeBone=RouteProbeBone(J);
+            if(!ProbeBone.IsNone()){
+                auto* Bone=G.Call(USkinnedMeshComponent::StaticClass(),TEXT("GetBoneIndex"),13,Row+2,Mesh);
+                G.Default(Bone,TEXT("BoneName"),*ProbeBone.ToString());
+                if(Bone->GetExecPin())RFlow=G.Run(RFlow,Bone);
+                auto* HasBone=G.Math(TEXT("GreaterEqual_IntInt"),Bone->GetReturnValuePin(),14,Row+2,nullptr,TEXT("0"));
+                RFlow=G.Branch(RFlow,HasBone,15,Row)->GetThenPin();
+            }
+            auto* Post=G.Call(SK,TEXT("GetPostProcessInstance"),16,Row+1,Mesh);
+            if(Post->GetExecPin())RFlow=G.Run(RFlow,Post);
+            auto* Anim=Post->GetReturnValuePin();
+            auto* HasAnim=G.Valid(Anim,17,Row+1);
+            auto* Class=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),18,Row+2);
+            G.Link(Anim,Class->FindPinChecked(TEXT("Object")));
+            auto* Path=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftClassPath"),17,Row+5);
+            G.Default(Path,TEXT("PathString"),*R.HostClass);
+            auto* Soft=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassPathToSoftClassRef"),18,Row+5);
+            G.Link(Path->GetReturnValuePin(),Soft->FindPinChecked(TEXT("SoftClassPath")));
+            auto* Resolve=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToClass"),19,Row+5);
+            G.Link(Soft->GetReturnValuePin(),Resolve->FindPinChecked(TEXT("SoftClass")));
+            auto* Match=G.Call(UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_ClassClass"),20,Row+3);
+            G.Link(Class->GetReturnValuePin(),Match->FindPinChecked(TEXT("A")));
+            G.Link(Resolve->GetReturnValuePin(),Match->FindPinChecked(TEXT("B")));
+            auto* AnimIsHost=G.Math(TEXT("BooleanAND"),HasAnim,21,Row+2,Match->GetReturnValuePin());
+            auto* NullUninit=G.Math(TEXT("Not_PreBool"),HasAnim,19,Row+7);
+            auto* ClassOK=G.Math(TEXT("BooleanOR"),AnimIsHost,22,Row+3,NullUninit);
+            RFlow=G.Branch(RFlow,ClassOK,23,Row)->GetThenPin();
+            if(Silent){
+                auto* Now=G.Call(UGameplayStatics::StaticClass(),TEXT("GetRealTimeSeconds"),24,Row+3)->GetReturnValuePin();
+                RFlow=G.Set(RFlow,ExpireAt,25,Row,G.Math(TEXT("Add_DoubleDouble"),Now,25,Row+2,nullptr,TEXT("20.0")));
+            }
+            MotionPreview(G,RFlow,Mesh,ClassOK,RouteHasMotion(J));
+        }
+    }
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 }
 
@@ -495,38 +583,6 @@ void ApplyPeers(FPanelGraph& G,PPin In){
         auto* Apply=G.Sequence(Ok->GetThenPin(),19,0);int Index=0;
         auto Next=[&](){if(Index>=2)Apply->AddInputPin();return Apply->GetThenPinGivenIndex(Index++);};
         if(!R.VisibilityFollowers.IsEmpty())SyncPreviewSkin(G,Next(),Mesh,R,34,-43);
-        auto* Stats=G.Branch(Next(),ShowStats,19,-10);
-        auto* Counters=G.Sequence(Stats->GetThenPin(),19,-9);
-        auto* Base=G.Branch(Counters->GetThenPinGivenIndex(0),SameAsset(G,AssetPath(G,Mesh,20,-4),R.Peers[0],22,-4),23,-4);
-        Inc(G,Base->GetThenPin(),BodyCount,25,-5);
-        PPin Alt=nullptr;
-        for(int I=1;I<R.Peers.Num();++I){
-            auto* Here=SameAsset(G,AssetPath(G,Mesh,17,-13-I),R.Peers[I],19,-13-I);
-            Alt=Alt?G.Math(TEXT("BooleanOR"),Alt,20,-13-I,Here):Here;
-        }
-        if(Alt){auto* Kind=G.Branch(Base->GetElsePin(),Alt,24,-3);Inc(G,Kind->GetThenPin(),AltCount,25,-3);Inc(G,Kind->GetElsePin(),CopyCount,25,-2);}
-        else Inc(G,Base->GetElsePin(),CopyCount,25,-3);
-        // One short entry per matched component. Predicted LOD can differ from a view's actual draw.
-        auto* Limit=G.Branch(Counters->GetThenPinGivenIndex(1),G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPPeerI"),20,-10),21,-10,nullptr,TEXT("8")),22,-9);
-        auto* Tag=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),22,-8);
-        G.Default(Tag,TEXT("A"),TEXT("   B"));
-        if(Alt){auto* S=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),21,-7);
-            G.Default(S,TEXT("A"),TEXT("   S"));G.Default(S,TEXT("B"),TEXT("   C"));G.Link(Alt,S->FindPinChecked(TEXT("bPickA")));G.Link(S->GetReturnValuePin(),Tag->FindPinChecked(TEXT("B")));}
-        else G.Default(Tag,TEXT("B"),TEXT("   C"));
-        G.Link(SameAsset(G,AssetPath(G,Mesh,18,-8),R.Peers[0],21,-8),Tag->FindPinChecked(TEXT("bPickA")));
-        auto* Level=G.Call(USkinnedMeshComponent::StaticClass(),TEXT("GetPredictedLODLevel"),22,-11,Mesh);
-        auto* Number=G.Call(UKismetStringLibrary::StaticClass(),TEXT("Conv_IntToString"),23,-11);
-        G.Link(Level->GetReturnValuePin(),Number->FindPinChecked(TEXT("InInt")));
-        auto* Recent=G.Call(UPrimitiveComponent::StaticClass(),TEXT("WasRecentlyRendered"),23,-12,Mesh);
-        G.Default(Recent,TEXT("Tolerance"),TEXT("0.35"));
-        auto* Star=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),24,-12);
-        G.Default(Star,TEXT("A"),TEXT("*"));G.Default(Star,TEXT("B"),TEXT(""));G.Link(Recent->GetReturnValuePin(),Star->FindPinChecked(TEXT("bPickA")));
-        PPin Tags=G.Get(TEXT("SPLevels"),23,-10);int DX=24;
-        for(auto* Add:{Tag,Number,Star}){
-            auto* Join=G.Call(UKismetStringLibrary::StaticClass(),TEXT("Concat_StrStr"),DX++,-10);
-            G.Link(Tags,Join->FindPinChecked(TEXT("A")));G.Link(Add->GetReturnValuePin(),Join->FindPinChecked(TEXT("B")));Tags=Join->GetReturnValuePin();
-        }
-        G.Set(Limit->GetThenPin(),TEXT("SPLevels"),27,-9,Tags);
         // Apply color to the original slots first. Extra parts inherit their
         // own component's material via the established mirror logic below.
         for(const auto& C:SPSettings().Bindings)if(C.Route==J && C.Palette())for(int Slot:C.Slots){
@@ -545,33 +601,51 @@ void ApplyPeers(FPanelGraph& G,PPin In){
         // Only the generated post-process instance for this exact route may
         // receive cached state. Preview components without one still work.
         if(!R.HostClass.IsEmpty()){
-            auto* Host=G.Call(USkeletalMeshComponent::StaticClass(),TEXT("GetPostProcessInstance"),20,-20,Mesh);
-            auto* Anim=Host->GetReturnValuePin();
-            auto* Begin=Next(); if(Host->GetExecPin())Begin=G.Run(Begin,Host);
-            // Only use the exact generated class. Guard class lookup on null.
-            PPin WakeMotion=nullptr;
-            if(HasMotion() && J==SPSettings().Local){
-                auto* Work=G.Sequence(Begin,21,-20);
-                Begin=Work->GetThenPinGivenIndex(0);
-                WakeMotion=Work->GetThenPinGivenIndex(1);
-            }
-            auto* Valid=G.Branch(Begin,G.Valid(Anim,21,-21),22,-20);
-            auto* Class=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),22,-22);
-            G.Link(Anim,Class->FindPinChecked(TEXT("Object")));
+            auto* Begin=Next();
             auto* Path=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftClassPath"),21,-24);
             G.Default(Path,TEXT("PathString"),*R.HostClass);
             auto* Soft=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassPathToSoftClassRef"),22,-24);
             G.Link(Path->GetReturnValuePin(),Soft->FindPinChecked(TEXT("SoftClassPath")));
             auto* Resolve=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToClass"),23,-24);
             G.Link(Soft->GetReturnValuePin(),Resolve->FindPinChecked(TEXT("SoftClass")));
+            const bool RouteHasMorphs=SPSettings().Morphs.ContainsByPredicate([&](const FSPMorph& M){return M.Route==J;});
+            if(RouteCanWake(J)){
+                auto* Work=G.Sequence(Begin,21,-20);
+                PPin WakeFlow=Work->GetThenPinGivenIndex(0);
+                auto* Host0=G.Call(USkeletalMeshComponent::StaticClass(),TEXT("GetPostProcessInstance"),20,76,Mesh);
+                if(Host0->GetExecPin())WakeFlow=G.Run(WakeFlow,Host0);
+                auto* Anim0=Host0->GetReturnValuePin();
+                auto* Valid0=G.Valid(Anim0,21,76);
+                auto* Class0=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),22,77);
+                G.Link(Anim0,Class0->FindPinChecked(TEXT("Object")));
+                auto* Equal0=G.Call(UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_ClassClass"),23,77);
+                G.Link(Class0->GetReturnValuePin(),Equal0->FindPinChecked(TEXT("A")));
+                G.Link(Resolve->GetReturnValuePin(),Equal0->FindPinChecked(TEXT("B")));
+                auto* AnimIsHost=G.Math(TEXT("BooleanAND"),Valid0,24,76,Equal0->GetReturnValuePin());
+                PPin NullUninit=G.Math(TEXT("Not_PreBool"),Valid0,22,80);
+                const FName ProbeBone=RouteProbeBone(J);
+                if(!ProbeBone.IsNone()){
+                    auto* Bone=G.Call(USkinnedMeshComponent::StaticClass(),TEXT("GetBoneIndex"),21,83,Mesh);
+                    G.Default(Bone,TEXT("BoneName"),*ProbeBone.ToString());
+                    if(Bone->GetExecPin())WakeFlow=G.Run(WakeFlow,Bone);
+                    auto* HasBone=G.Math(TEXT("GreaterEqual_IntInt"),Bone->GetReturnValuePin(),22,83,nullptr,TEXT("0"));
+                    NullUninit=G.Math(TEXT("BooleanAND"),NullUninit,24,82,HasBone);
+                }
+                auto* ClassOK=G.Math(TEXT("BooleanOR"),AnimIsHost,25,79,NullUninit);
+                MotionPreview(G,WakeFlow,Mesh,ClassOK,RouteHasMotion(J));
+                Begin=Work->GetThenPinGivenIndex(1);
+            }
+            // Re-fetch after wake so a newly re-enabled host receives properties immediately.
+            auto* Host=G.Call(USkeletalMeshComponent::StaticClass(),TEXT("GetPostProcessInstance"),20,-20,Mesh);
+            auto* Anim=Host->GetReturnValuePin();
+            if(Host->GetExecPin())Begin=G.Run(Begin,Host);
+            auto* Valid=G.Branch(Begin,G.Valid(Anim,21,-21),22,-20);
+            auto* Class=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),22,-22);
+            G.Link(Anim,Class->FindPinChecked(TEXT("Object")));
             auto* Equal=G.Call(UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_ClassClass"),24,-22);
             G.Link(Class->GetReturnValuePin(),Equal->FindPinChecked(TEXT("A")));
             G.Link(Resolve->GetReturnValuePin(),Equal->FindPinChecked(TEXT("B")));
             auto* Flow=G.Branch(Valid->GetThenPin(),Equal->GetReturnValuePin(),25,-20)->GetThenPin();
-            if(WakeMotion){
-                auto* Check=G.Branch(WakeMotion,G.Valid(Anim,41,82),42,82);
-                MotionPreview(G,Check->GetThenPin(),Mesh,Equal->GetReturnValuePin());
-            }
             int PushX=26;
             for(const auto& Rule:R.Visibility){
                 auto* Push=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetBoolPropertyByName"),PushX,-20);
@@ -580,12 +654,123 @@ void ApplyPeers(FPanelGraph& G,PPin In){
                 G.Link(HiddenBy(G,Rule.Value,PushX,-19),Push->FindPinChecked(TEXT("Value")));
                 Flow=G.Run(Flow,Push);PushX+=2;
             }
+            for(const auto& State:R.MorphControlStates){
+                auto* Push=G.Call(UKismetSystemLibrary::StaticClass(),State.Value?TEXT("SetIntPropertyByName"):TEXT("SetBoolPropertyByName"),PushX,-20);
+                G.Link(Anim,Push->FindPinChecked(TEXT("Object")));
+                G.Default(Push,TEXT("PropertyName"),*State.Key.ToString());
+                G.Link(G.Get(State.Key,PushX,-19),Push->FindPinChecked(TEXT("Value")));
+                Flow=G.Run(Flow,Push);PushX+=2;
+            }
+            if(RouteHasMorphs){
+                for(const auto& Morph:SPSettings().MorphControls){
+                    if(Morph.Mode==TEXT("MANUAL") || Morph.Mode==TEXT("ANIMATED")){
+                        auto* Value=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetDoublePropertyByName"),PushX,-20);
+                        G.Link(Anim,Value->FindPinChecked(TEXT("Object")));
+                        G.Default(Value,TEXT("PropertyName"),*Morph.ValueState.ToString());
+                        G.Link(G.Get(Morph.ValueState,PushX,-19),Value->FindPinChecked(TEXT("Value")));
+                        Flow=G.Run(Flow,Value);PushX+=2;
+                    }
+                    if(Morph.Mode==TEXT("ANIMATED")){
+                        auto* Dir=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetDoublePropertyByName"),PushX,-20);
+                        G.Link(Anim,Dir->FindPinChecked(TEXT("Object")));
+                        G.Default(Dir,TEXT("PropertyName"),*Morph.DirectionState.ToString());
+                        G.Link(G.Get(Morph.DirectionState,PushX,-19),Dir->FindPinChecked(TEXT("Value")));
+                        Flow=G.Run(Flow,Dir);PushX+=2;
+                    }
+                    auto* Speed=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetDoublePropertyByName"),PushX,-20);
+                    G.Link(Anim,Speed->FindPinChecked(TEXT("Object")));
+                    G.Default(Speed,TEXT("PropertyName"),*Morph.SpeedState.ToString());
+                    G.Link(G.Get(Morph.SpeedState,PushX,-19),Speed->FindPinChecked(TEXT("Value")));
+                    Flow=G.Run(Flow,Speed);PushX+=2;
+                    auto* Playing=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetBoolPropertyByName"),PushX,-20);
+                    G.Link(Anim,Playing->FindPinChecked(TEXT("Object")));
+                    G.Default(Playing,TEXT("PropertyName"),*Morph.PlayingState.ToString());
+                    G.Link(G.Get(Morph.PlayingState,PushX,-19),Playing->FindPinChecked(TEXT("Value")));
+                    Flow=G.Run(Flow,Playing);PushX+=2;
+                }
+            }
             auto* Acknowledge=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("SetBoolPropertyByName"),PushX,-20);
             G.Link(Anim,Acknowledge->FindPinChecked(TEXT("Object")));
             G.Default(Acknowledge,TEXT("PropertyName"),TEXT("bSPPeerAccepted"));
             G.Default(Acknowledge,TEXT("Value"),TEXT("true"));
             G.Run(Flow,Acknowledge);
         }
+        // Panel-open diagnostics run after WakeMotion so SPLevels reflects live post-wake host status.
+        auto* Stats=G.Branch(Next(),ShowStats,19,-10);
+        auto* Counters=G.Sequence(Stats->GetThenPin(),19,-9);
+        auto* Base=G.Branch(Counters->GetThenPinGivenIndex(0),SameAsset(G,AssetPath(G,Mesh,20,-4),R.Peers[0],22,-4),23,-4);
+        Inc(G,Base->GetThenPin(),BodyCount,25,-5);
+        PPin Alt=nullptr;
+        for(int I=1;I<R.Peers.Num();++I){
+            auto* Here=SameAsset(G,AssetPath(G,Mesh,17,-13-I),R.Peers[I],19,-13-I);
+            Alt=Alt?G.Math(TEXT("BooleanOR"),Alt,20,-13-I,Here):Here;
+        }
+        if(Alt){auto* Kind=G.Branch(Base->GetElsePin(),Alt,24,-3);Inc(G,Kind->GetThenPin(),AltCount,25,-3);Inc(G,Kind->GetElsePin(),CopyCount,25,-2);}
+        else Inc(G,Base->GetElsePin(),CopyCount,25,-3);
+        // One short entry per matched component. Predicted LOD can differ from a view's actual draw.
+        auto* Limit=G.Branch(Counters->GetThenPinGivenIndex(1),G.Math(TEXT("Less_IntInt"),G.Get(TEXT("SPPeerI"),20,-10),21,-10,nullptr,TEXT("8")),22,-9);
+        PPin TagFlow=Limit->GetThenPin();
+        auto* Tag=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),22,-8);
+        G.Default(Tag,TEXT("A"),TEXT("   B"));
+        if(Alt){auto* S=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),21,-7);
+            G.Default(S,TEXT("A"),TEXT("   S"));G.Default(S,TEXT("B"),TEXT("   C"));G.Link(Alt,S->FindPinChecked(TEXT("bPickA")));G.Link(S->GetReturnValuePin(),Tag->FindPinChecked(TEXT("B")));}
+        else G.Default(Tag,TEXT("B"),TEXT("   C"));
+        G.Link(SameAsset(G,AssetPath(G,Mesh,18,-8),R.Peers[0],21,-8),Tag->FindPinChecked(TEXT("bPickA")));
+        auto* Level=G.Call(USkinnedMeshComponent::StaticClass(),TEXT("GetPredictedLODLevel"),22,-11,Mesh);
+        auto* Number=G.Call(UKismetStringLibrary::StaticClass(),TEXT("Conv_IntToString"),23,-11);
+        G.Link(Level->GetReturnValuePin(),Number->FindPinChecked(TEXT("InInt")));
+        auto* Recent=G.Call(UPrimitiveComponent::StaticClass(),TEXT("WasRecentlyRendered"),23,-12,Mesh);
+        G.Default(Recent,TEXT("Tolerance"),TEXT("0.35"));
+        auto* Star=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),24,-12);
+        G.Default(Star,TEXT("A"),TEXT("*"));G.Default(Star,TEXT("B"),TEXT(""));G.Link(Recent->GetReturnValuePin(),Star->FindPinChecked(TEXT("bPickA")));
+        auto* SKStat=USkeletalMeshComponent::StaticClass();
+        auto* StatDis=G.Call(SKStat,TEXT("GetDisablePostProcessBlueprint"),22,-15,Mesh);
+        if(StatDis->GetExecPin())TagFlow=G.Run(TagFlow,StatDis);
+        auto* StatPost=G.Call(SKStat,TEXT("GetPostProcessInstance"),22,-16,Mesh);
+        if(StatPost->GetExecPin())TagFlow=G.Run(TagFlow,StatPost);
+        auto* StatAnim=StatPost->GetReturnValuePin();
+        auto* StatValid=G.Valid(StatAnim,23,-16);
+        auto* StatPaused=G.Read(Mesh,SKStat,TEXT("bPauseAnims"),22,-17);
+        auto* StatNoUpd=G.Read(Mesh,SKStat,TEXT("bNoSkeletonUpdate"),22,-18);
+        auto* StatFollow=G.Valid(G.Read(Mesh,USkinnedMeshComponent::StaticClass(),TEXT("LeaderPoseComponent"),22,-19),23,-19);
+        auto* IsPse=G.Math(TEXT("BooleanOR"),G.Math(TEXT("BooleanOR"),StatPaused,24,-17,StatNoUpd),25,-17,StatFollow);
+        PPin CodePin=nullptr;
+        if(!R.HostClass.IsEmpty()){
+            auto* StatCls=G.Call(UGameplayStatics::StaticClass(),TEXT("GetObjectClass"),23,-14);
+            G.Link(StatAnim,StatCls->FindPinChecked(TEXT("Object")));
+            auto* StatPath=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("MakeSoftClassPath"),22,-13);
+            G.Default(StatPath,TEXT("PathString"),*R.HostClass);
+            auto* StatSoft=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassPathToSoftClassRef"),23,-13);
+            G.Link(StatPath->GetReturnValuePin(),StatSoft->FindPinChecked(TEXT("SoftClassPath")));
+            auto* StatRes=G.Call(UKismetSystemLibrary::StaticClass(),TEXT("Conv_SoftClassReferenceToClass"),24,-13);
+            G.Link(StatSoft->GetReturnValuePin(),StatRes->FindPinChecked(TEXT("SoftClass")));
+            auto* StatEq=G.Call(UKismetMathLibrary::StaticClass(),TEXT("EqualEqual_ClassClass"),25,-14);
+            G.Link(StatCls->GetReturnValuePin(),StatEq->FindPinChecked(TEXT("A")));
+            G.Link(StatRes->GetReturnValuePin(),StatEq->FindPinChecked(TEXT("B")));
+            auto* SelOk=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),26,-14);
+            G.Default(SelOk,TEXT("A"),TEXT(":OK"));G.Default(SelOk,TEXT("B"),TEXT(":OTH"));
+            G.Link(StatEq->GetReturnValuePin(),SelOk->FindPinChecked(TEXT("bPickA")));
+            CodePin=SelOk->GetReturnValuePin();
+        }
+        auto* SelNil=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),26,-15);
+        if(CodePin)G.Link(CodePin,SelNil->FindPinChecked(TEXT("A")));
+        else G.Default(SelNil,TEXT("A"),TEXT(":OTH"));
+        G.Default(SelNil,TEXT("B"),TEXT(":NIL"));
+        G.Link(StatValid,SelNil->FindPinChecked(TEXT("bPickA")));
+        auto* SelOff=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),26,-16);
+        G.Default(SelOff,TEXT("A"),TEXT(":OFF"));
+        G.Link(SelNil->GetReturnValuePin(),SelOff->FindPinChecked(TEXT("B")));
+        G.Link(StatDis->GetReturnValuePin(),SelOff->FindPinChecked(TEXT("bPickA")));
+        auto* SelPse=G.Call(UKismetMathLibrary::StaticClass(),TEXT("SelectString"),26,-17);
+        G.Default(SelPse,TEXT("A"),TEXT(":PSE"));
+        G.Link(SelOff->GetReturnValuePin(),SelPse->FindPinChecked(TEXT("B")));
+        G.Link(IsPse,SelPse->FindPinChecked(TEXT("bPickA")));
+        PPin Tags=G.Get(TEXT("SPLevels"),23,-10);int DX=24;
+        for(auto* Add:{Tag,Number,Star,SelPse}){
+            auto* Join=G.Call(UKismetStringLibrary::StaticClass(),TEXT("Concat_StrStr"),DX++,-10);
+            G.Link(Tags,Join->FindPinChecked(TEXT("A")));G.Link(Add->GetReturnValuePin(),Join->FindPinChecked(TEXT("B")));Tags=Join->GetReturnValuePin();
+        }
+        G.Set(TagFlow,TEXT("SPLevels"),28,-9,Tags);
         for(const auto& Rule:R.Visibility){
             int Slot=Rule.Key;
             auto* Hidden=HiddenBy(G,Rule.Value,20,Index*4+1);
@@ -658,7 +843,7 @@ PPin UpdatePartSearch(FPanelGraph& G,PPin In){
     auto* Continue=G.Branch(Work->GetThenPinGivenIndex(0),Pending->GetReturnValuePin(),9,66);
     auto* Now=G.Call(UGameplayStatics::StaticClass(),TEXT("GetRealTimeSeconds"),9,69)->GetReturnValuePin();
     auto* Due=G.Branch(Continue->GetElsePin(),G.Math(TEXT("GreaterEqual_DoubleDouble"),Now,10,68,G.Get(NextPartScan,9,70)),11,68);
-    auto* Delay=G.Set(Due->GetThenPin(),NextPartScan,12,68,G.Math(TEXT("Add_DoubleDouble"),Now,11,69,nullptr,HasVisibilitySync()?TEXT("0.55"):TEXT("2.0")));
+    auto* Delay=G.Set(Due->GetThenPin(),NextPartScan,12,68,G.Math(TEXT("Add_DoubleDouble"),Now,11,69,nullptr,(HasVisibilitySync()||HasMotion())?TEXT("0.55"):TEXT("2.0")));
     auto* Reset=G.Run(Delay,G.Array(TEXT("Array_Clear"),G.Get(PartTargets,12,69),13,68));
     Reset=G.Set(Reset,DirtyName,14,68,nullptr,TEXT("true"));
     auto* Find=G.Invoke(Continue->GetThenPin(),TEXT("SPFindParts"),15,66);
@@ -686,7 +871,7 @@ void UpdatePeers(FPanelGraph& G,PPin In,PPin Border){
     // (pawns and their attachments) is separately throttled, never per frame.
     PPin Override=nullptr;int Row=60;
     // Even the first outfit hides the sections of all other choices.
-    if(!SPSettings().HasOutfits())for(const auto& C:SPSettings().Controls){
+    if(!SPSettings().HasOutfits() && !HasMotion() && !SPSettings().HasMorphs())for(const auto& C:SPSettings().Controls){
         PPin Used=G.Get(C.Hidden,8,Row);
         if(C.Palette())Used=G.Math(TEXT("Greater_IntInt"),Used,9,Row,nullptr,TEXT("0"));
         Override=Override?G.Math(TEXT("BooleanOR"),Override,10,Row,Used):Used;++Row;
@@ -717,7 +902,7 @@ void InstallPeers(UWidgetBlueprint* BP){
         FBlueprintEditorUtils::AddMemberVariable(BP,Name,Type);
     Type.PinCategory=UEdGraphSchema_K2::PC_String;FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPLine"),Type);
     FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPLevels"),Type);
-    if(HasMotion() || HasVisibilitySync())InstallMotion(BP);
+    if(HasPeerWake() || HasVisibilitySync())InstallMotion(BP);
     Type.PinCategory=UEdGraphSchema_K2::PC_Object;Type.ContainerType=EPinContainerType::Array;
     Type.PinSubCategoryObject=UActorComponent::StaticClass();FBlueprintEditorUtils::AddMemberVariable(BP,TEXT("SPComponents"),Type);
     Type.PinSubCategoryObject=USkeletalMeshComponent::StaticClass();FBlueprintEditorUtils::AddMemberVariable(BP,ListName,Type);

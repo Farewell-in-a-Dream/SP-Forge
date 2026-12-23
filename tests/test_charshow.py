@@ -64,7 +64,7 @@ def _name_batch(names):
             + b''.join(encoded))
 
 
-def _zen(package, imports, exports, *, imported_hashes=None, templates=None, export_hashes=None):
+def _zen(package, imports, exports, *, imported_hashes=None, templates=None, export_hashes=None, package_flags=0):
     """Write a minimal valid header and tagged payloads for the patcher's parser."""
     names = [package, 'None']
     for name, props in exports:
@@ -107,7 +107,7 @@ def _zen(package, imports, exports, *, imported_hashes=None, templates=None, exp
         payload += serial
     stop = len(header)
     header += _name_batch(imports)
-    struct.pack_into('<13I', header, 0, 1, len(header), 0, 0, 0, 0,
+    struct.pack_into('<13I', header, 0, 1, len(header), 0, 0, package_flags, 0,
                      hashes_at, imports_at, exports_at, stop, stop, stop, stop)
     return bytes(header + payload + bytes.fromhex('c1832a9e'))
 
@@ -397,6 +397,34 @@ class CharShowTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             charshow.merge_charshow_patches(make_patch(0), make_patch(2))
+
+    def test_static_pp_prefixes_cover_ultimate_seqres_and_umap_flag_merge(self):
+        ult_bp = f'/Game/ArtRes/Ultimate/BP_{HERO}_Ult'
+        seq_map = f'/Game/ArtRes/SeqRes/Invite/L_{HERO}_Invite'
+        interact_bp = f'/Game/InteractableObjectActor/BP_{HERO}_Seat'
+        imports = [BODY, STATE]
+        ult_raw = _zen(ult_bp, imports, [(LEAF, [_mesh(-1), _disabled(0x10)])])
+        seq_raw = _zen(seq_map, imports, [
+            (LEAF, [_mesh(-1), _disabled(0x10)]),
+            (STATE.rsplit('/', 1)[-1], [_mesh(-2), _disabled(0x18)]),
+        ], package_flags=charshow._PKG_CONTAINS_MAP)
+        int_raw = _zen(interact_bp, imports, [(LEAF, [_mesh(-1), _disabled(0x10)])])
+        store = FakeStore({ult_bp: ult_raw, seq_map: seq_raw, interact_bp: int_raw})
+        hits = {pkg: (raw, deps, rep) for pkg, raw, deps, rep in charshow.patch_charshow_bps(_plan(), store)}
+        self.assertEqual(set(hits), {ult_bp, seq_map, interact_bp})
+        self.assertFalse(hits[ult_bp][2]['is_umap'])
+        self.assertTrue(hits[seq_map][2]['is_umap'])
+        self.assertFalse(hits[interact_bp][2]['is_umap'])
+        self.assertEqual(_flags(hits[seq_map][0], 0), 0x00)
+        self.assertEqual(_flags(hits[seq_map][0], 1), 0x18)
+
+        # Merging two flag-edit patches on a .umap package preserves both bits.
+        second_hits = {pkg: (raw, deps, rep) for pkg, raw, deps, rep in charshow.patch_charshow_bps(_plan(STATE), store)}
+        merged, deps, rep = charshow.merge_charshow_patches(hits[seq_map], second_hits[seq_map])
+        self.assertTrue(rep['is_umap'])
+        self.assertEqual(deps, imports)
+        self.assertEqual([_flags(merged, 0), _flags(merged, 1)], [0x00, 0x08])
+        self.assertEqual(rep['meshes'], [BODY, STATE])
 
 
 if __name__ == '__main__':

@@ -61,7 +61,7 @@ def _route(blob: bytes, mesh_pkg: str, native_post: str) -> tuple[str, list[str]
             return None
         suffix = leaf[len("PDA_PlotActor_Avatar_") :]
         expected_mesh = mesh_pkg
-        allowed_pabp = {native_post}
+        allowed_pabp = {native_post} if native_post else None
     else:
         if leaf.startswith("PDA_Scenario_Scenario_PlotActor_Avatar_"):
             suffix = leaf[len("PDA_Scenario_Scenario_PlotActor_Avatar_") :]
@@ -70,13 +70,16 @@ def _route(blob: bytes, mesh_pkg: str, native_post: str) -> tuple[str, list[str]
         else:
             return None
         expected_mesh = mesh_pkg
-        native_leaf = native_post.rsplit("/", 1)[-1]
-        allowed_pabp = {
-            native_post,
-            _SCENARIO_PABP_ROOT + "SP_PABP_Scenario_" + native_leaf[len("SP_PABP_") :]
-            if native_leaf.startswith("SP_PABP_")
-            else "",
-        }
+        if native_post:
+            native_leaf = native_post.rsplit("/", 1)[-1]
+            allowed_pabp = {
+                native_post,
+                _SCENARIO_PABP_ROOT + "SP_PABP_Scenario_" + native_leaf[len("SP_PABP_") :]
+                if native_leaf.startswith("SP_PABP_")
+                else "",
+            }
+        else:
+            allowed_pabp = None
     if not suffix or expected_mesh not in imports:
         return None
     # The object index must bind the public hash to this exact imported package.
@@ -91,7 +94,7 @@ def _route(blob: bytes, mesh_pkg: str, native_post: str) -> tuple[str, list[str]
         return None
     pabp_roots = (_PABP_ROOT, _SCENARIO_PABP_ROOT) if package.startswith(_SCENARIO_ROOT) else (_PABP_ROOT,)
     pabps = [n for n in imports if n.startswith(pabp_roots)]
-    if len(pabps) != 1 or pabps[0] not in allowed_pabp:
+    if len(pabps) != 1 or (allowed_pabp is not None and pabps[0] not in allowed_pabp):
         return None
     cls = pabps[0].rsplit("/", 1)[1] + "_C"
     if refs(pabps[0]) != {_u64_name(cls), _u64_name("Default__" + cls)}:

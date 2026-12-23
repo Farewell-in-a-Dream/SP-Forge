@@ -27,6 +27,14 @@ def save(obj):
     require(assets.save_loaded_asset(obj,False),"cannot save "+obj.get_name())
 def import_mesh():
     pkg=plan['package']
+    morphs=plan.get('morphs') or []
+    require(isinstance(morphs,list),'morphs must be a list')
+    morph_names=[row.get('name') for row in morphs if isinstance(row,dict)]
+    require(len(morph_names)==len(morphs) and len(set(morph_names))==len(morph_names) and
+            all(isinstance(name,str) and name.isascii() and name.replace('_','').isalnum() for name in morph_names),
+            'invalid or duplicate morph target names')
+    bone_driven_morphs=[row for row in morphs if isinstance(row,dict) and row.get('bones')]
+    require(len(bone_driven_morphs)==len(morphs),'all runtime morphs must be bone-driven (SP_MB_*)')
     if plan.get('variant',{}).get('mode')=='RETARGET':
         parts=pkg.split('/')
         require(pkg.startswith('/Game/ArtRes/CharRes/') and len(parts)>=7 and parts[4] in ('Hero','Boss','NPC'),'bad retarget package')
@@ -71,6 +79,9 @@ def import_mesh():
     result['fbx_names']=[str(s.get_editor_property("imported_material_slot_name")) for s in arr]
     log(result['fbx_names'])
     require(len(arr)==len(plan["slots"]),"unexpected slot count")
+    targets=mesh.get_editor_property('morph_targets')
+    require(not list(targets),'unexpected native MorphTargets in bone-driven/non-morph plan')
+    result['morph_targets']=[]
     matcache={}
     parent=u.load_asset('/Engine/EngineMaterials/DefaultMaterial')
     for i,src in enumerate(plan['slots']):
@@ -116,7 +127,18 @@ def import_mesh():
     result.update({"names":names,"materials":[component.get_material(i).get_path_name() for i in range(len(arr))],
                    "bones":component.get_num_bones(),"root":str(component.get_bone_name(0))})
     log(result)
-    require(result['bones']==plan['bone_count'] and result['root']=='root','armature issue')
+    expected_bones=plan['bone_count']+int(plan.get('morph_bone_count',0))
+    require(result['bones']==expected_bones and result['root']=='root','armature issue')
+    if bone_driven_morphs:
+        verified_mb=0
+        for row in bone_driven_morphs:
+            for b in row['bones']:
+                bname=u.Name(b['bone'])
+                bidx=component.get_bone_index(bname)
+                require(bidx>=0,'missing morph bone '+b['bone'])
+                require(str(component.get_parent_bone(bname))==b['parent'],'morph bone parent mismatch '+b['bone'])
+                verified_mb+=1
+        result['morph_bones']=dict(morphs=len(bone_driven_morphs),bones=verified_mb)
     for i,s in enumerate(plan['slots']):
         require(names[i]==s['slot'] and component.get_material_index(u.Name(s['slot']))==i,'name mismatch '+str(i))
         require(component.get_material(i).get_path_name().split('.')[0]==s['material'],'MI mismatch')
@@ -155,7 +177,10 @@ def main():
     # and its package-store dependencies with the patched native asset before
     # finalizing the container.
     for path in plan.get('avatar_packages',()):
-        require(path.startswith('/Game/LogicRes/Configs/SPCharacterDataDriven/InstanceCharacterData/') and
+        require(path.startswith((
+                    '/Game/LogicRes/Configs/SPCharacterDataDriven/InstanceCharacterData/',
+                    '/Game/LogicRes/Configs/SPCharacterDataDriven/PlotProxy/Character/',
+                )) and
                 path.rsplit('/',1)[1].startswith('CDA_PawnAvatar_'),'invalid visibility source '+path)
         marker=new(path,u.MaterialInstanceConstant,u.MaterialInstanceConstantFactoryNew())
         u.MaterialEditingLibrary.set_material_instance_parent(marker,u.load_asset('/Engine/EngineMaterials/DefaultMaterial'))
@@ -166,15 +191,22 @@ def main():
         marker=new(path,u.MaterialInstanceConstant,u.MaterialInstanceConstantFactoryNew())
         u.MaterialEditingLibrary.set_material_instance_parent(marker,u.load_asset('/Engine/EngineMaterials/DefaultMaterial'))
         save(marker)
+    _pp_prefixes=(
+        '/Game/ArtRes/LevelSequenceRes/CharShow/BP_CharShow/',
+        '/Game/ArtRes/Ultimate/',
+        '/Game/ArtRes/GaCha/',
+        '/Game/ArtRes/LevelSequenceRes/GaCha/',
+        '/Game/ArtRes/SeqRes/',
+        '/Game/InteractableObjectActor/',
+    )
     for path in plan.get('charshow_bp_packages',()):
-        require(path.startswith('/Game/ArtRes/LevelSequenceRes/CharShow/BP_CharShow/') and
-                'charshow' in path.rsplit('/',1)[1].lower(),'invalid charshow bp '+path)
+        require(path.startswith(_pp_prefixes),'invalid charshow bp '+path)
         marker=new(path,u.MaterialInstanceConstant,u.MaterialInstanceConstantFactoryNew())
         u.MaterialEditingLibrary.set_material_instance_parent(marker,u.load_asset('/Engine/EngineMaterials/DefaultMaterial'))
         save(marker)
+    _map_prefixes=('/Game/ArtRes/LevelSequenceRes/CharShow/',)+_pp_prefixes
     for path in plan.get('charshow_map_packages',()):
-        require(path.startswith('/Game/ArtRes/LevelSequenceRes/CharShow/') and
-                path.rsplit('/',1)[1].startswith('CharShow_'),'invalid charshow map '+path)
+        require(path.startswith(_map_prefixes),'invalid charshow map '+path)
         umap_file=root/'Content'/(path[6:]+'.umap')
         if not umap_file.is_file():
             folder,leaf=path.rsplit('/',1)

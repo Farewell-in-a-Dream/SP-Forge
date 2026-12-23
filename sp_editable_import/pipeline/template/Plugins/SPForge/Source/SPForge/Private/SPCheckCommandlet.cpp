@@ -28,24 +28,33 @@
 #include "BonePose.h"
 #include "Components/Button.h"
 #include "Components/CanvasPanel.h"
+#include "Components/CheckBox.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Blueprint/WidgetLayoutLibrary.h"
 #include "Components/Border.h"
+#include "Components/ScrollBox.h"
+#include "Components/Slider.h"
 #include "Components/TextBlock.h"
 #include "Components/WidgetSwitcher.h"
 #include "Components/Image.h"
 #include "Components/VerticalBox.h"
 #include "Components/HorizontalBox.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
 #include "Animation/SkeletalMeshActor.h"
 #include "UObject/UnrealType.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/Application/SlateUser.h"
+#include "Input/HittestGrid.h"
+#include "Layout/WidgetPath.h"
 #include "Misc/MemStack.h"
+#include "Misc/ScopeExit.h"
 #include "Modules/ModuleManager.h"
 #include "Interfaces/ISlateNullRendererModule.h"
+#include "Widgets/SVirtualWindow.h"
 #include "Widgets/SWidget.h"
 
 USPCheckCommandlet::USPCheckCommandlet()
@@ -280,11 +289,11 @@ int32 USPCheckCommandlet::Main(const FString& Params)
     const bool HasVisibility=Config.Routes.IsValidIndex(Config.Local) && !Config.Routes[Config.Local].VisibilityFollowers.IsEmpty();
     const bool TeamProbe=HasVisibility && FParse::Param(*Params,TEXT("TeamPreview"));
     if(FParse::Param(*Params,TEXT("VisibilitySync")))return HasVisibility?CheckVisibilitySync(Config,FParse::Param(*Params,TEXT("TestFive"))):5;
-    const bool Silent=!Config.HasControls() && (Config.HasDynamics() || HasVisibility);
+    const bool Silent=!Config.HasPanel() && (Config.HasDynamics() || HasVisibility);
     if(FParse::Param(*Params,TEXT("CheckPhysics"))){
         const int32 Result=CheckDynamics(Config,FParse::Param(*Params,TEXT("ProbeMotion")));
         if(Result || !Silent)return Result;
-    }else if(!TeamProbe && !Config.HasControls())return 3;
+    }else if(!TeamProbe && !Config.HasPanel())return 3;
     USkeletalMesh* Mesh=LoadObject<USkeletalMesh>(nullptr,*(Config.Mesh+TEXT(".")+FPackageName::GetShortName(Config.Mesh)));
     const FString PanelPath=Config.Widget+(Silent?TEXT(".WBP_SPMotion_C"):TEXT(".WBP_Cloak_C"));
     SP_REQUIRE(Mesh,"skeletal mesh loads independently");
@@ -504,6 +513,9 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         if(!Result)UE_LOG(LogTemp,Display,TEXT("SP_MOTION_SILENT DONE"));
         return Result;
     }
+    if(FParse::Param(*Params,TEXT("CheckMorphs")) || (!Config.HasControls() && Config.HasMorphs())){
+#include "CheckMorphs.inl"
+    }
     const auto& First=Config.LocalFirst();const int32 Part=First.Slots[0];
     const bool HasOutfits=Config.Controls.ContainsByPredicate([](const FSPControl& C){return C.Outfit();});
     const FKey PanelKey(*SPPhysical(Config.PanelKey));
@@ -536,7 +548,10 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         Pose[Root].AddToTranslation(FVector(7.0,3.0,1.0));
         const FTransform Input=Pose[Root];
         SP_REQUIRE(Pose.GetNumBones()>1,"test pose has a non-root bone");
-        const FCompactPoseBoneIndex Child(Config.Dynamics.IsEmpty()?Pose.GetNumBones()/2:1);
+        const bool HasLocalMorphBones=Config.Morphs.ContainsByPredicate([&](const FSPMorph& M){
+            return M.Route==Config.Local && !M.Bones.IsEmpty();
+        });
+        const FCompactPoseBoneIndex Child((Config.Dynamics.IsEmpty() && !HasLocalMorphBones)?Pose.GetNumBones()/2:1);
         Pose[Child].AddToTranslation(FVector(0.6,-2.0,1.2));
         const FTransform ChildInput=Pose[Child];
         FBlendedHeapCurve Curve;
@@ -659,6 +674,44 @@ int32 USPCheckCommandlet::Main(const FString& Params)
     };
     if(!Config.Dynamics.IsEmpty() && !Cold && FParse::Param(*Params,TEXT("CheckPreviewMotion")) && !Params.Contains(TEXT("PassiveMesh="))){
         if(CheckPreviewMotion(UI,Border))return 1;
+    }
+    if(!Cold && !Config.Controls.IsEmpty() && Config.Morphs.IsEmpty() && Config.Dynamics.IsEmpty() && !Params.Contains(TEXT("PassiveMesh="))){
+        auto* SwitchPeerOwner=W->SpawnActor<APawn>();
+        auto* SwitchPeer=NewObject<USkeletalMeshComponent>(SwitchPeerOwner);
+        SwitchPeer->SetSkeletalMeshAsset(Mesh);
+        SwitchPeer->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+        SwitchPeerOwner->SetRootComponent(SwitchPeer);SwitchPeer->RegisterComponent();
+        SwitchPeerOwner->SetActorHiddenInGame(false);SwitchPeer->SetHiddenInGame(false);SwitchPeer->SetVisibility(true);
+        SwitchPeer->SetComponentTickEnabled(true);SwitchPeer->SetLastRenderTime(W->GetTimeSeconds());
+        SwitchPeer->SetDisablePostProcessBlueprint(true);
+
+        auto* SwitchProtOwner=W->SpawnActor<APawn>();
+        auto* SwitchProt=NewObject<USkeletalMeshComponent>(SwitchProtOwner);
+        SwitchProt->SetSkeletalMeshAsset(Mesh);
+        SwitchProt->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+        SwitchProt->bPauseAnims=true;
+        SwitchProtOwner->SetRootComponent(SwitchProt);SwitchProt->RegisterComponent();
+        SwitchProtOwner->SetActorHiddenInGame(false);SwitchProt->SetHiddenInGame(false);SwitchProt->SetVisibility(true);
+        SwitchProt->SetComponentTickEnabled(true);SwitchProt->SetLastRenderTime(W->GetTimeSeconds());
+        SwitchProt->SetDisablePostProcessBlueprint(true);
+
+        SP_REQUIRE(SwitchPeer->GetDisablePostProcessBlueprint() && SwitchProt->GetDisablePostProcessBlueprint(),
+            "pure-switch APawn peers start with post-process disabled");
+        for(int32 I=0;I<60 && SwitchPeer->GetDisablePostProcessBlueprint();++I){
+            W->RealTimeSeconds+=1.f/60.f;
+            Target->SetLastRenderTime(W->GetTimeSeconds());
+            SwitchPeer->SetLastRenderTime(W->GetTimeSeconds());
+            TickPanel();
+        }
+        SP_REQUIRE(!SwitchPeer->GetDisablePostProcessBlueprint() && SwitchPeer->GetPostProcessInstance() &&
+            SwitchPeer->GetPostProcessInstance()->GetClass()==Host,
+            "pure-switch post-spawn disabled APawn peer recovers post-process");
+        SP_REQUIRE(SwitchProt->GetDisablePostProcessBlueprint() && SwitchProt->bPauseAnims,
+            "pure-switch paused protected peer remains disabled");
+        SwitchPeer->UnregisterComponent();SwitchPeerOwner->Destroy();
+        SwitchProt->UnregisterComponent();SwitchProtOwner->Destroy();
+        W->RealTimeSeconds+=1.0;
+        for(int32 I=0;I<12;++I)TickPanel();
     }
     int32 PaletteRoute=Config.Local;
     auto* PaletteTarget=Target;
@@ -863,6 +916,32 @@ int32 USPCheckCommandlet::Main(const FString& Params)
         if(Choice)for(int I=0;I<Color->Images.Num() && Choice->GetPropertyValue_InContainer(UI)!=OriginalChoice;++I)Click(*Color);
         Detached->UnregisterComponent();DetachedOwner->Destroy();
         for(auto* Filler:Fillers)Filler->Destroy();
+        if(Config.Morphs.ContainsByPredicate([](const FSPMorph& M){return M.Route==0 && !M.Bones.IsEmpty();})){
+            auto* RouteOwner=W->SpawnActor<AActor>();
+            auto* RoutePeer=NewObject<USkeletalMeshComponent>(RouteOwner);
+            RoutePeer->SetDisablePostProcessBlueprint(true);
+            RoutePeer->SetSkeletalMeshAsset(OtherMesh);
+            RoutePeer->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+            RoutePeer->VisibilityBasedAnimTickOption=EVisibilityBasedAnimTickOption::OnlyTickMontagesAndRefreshBonesWhenPlayingMontages;
+            RouteOwner->SetRootComponent(RoutePeer);RoutePeer->RegisterComponent();
+            RouteOwner->SetActorHiddenInGame(false);RoutePeer->SetHiddenInGame(false);RoutePeer->SetVisibility(true);
+            RoutePeer->SetComponentTickEnabled(true);RoutePeer->SetLastRenderTime(W->GetTimeSeconds());
+            SP_REQUIRE(RoutePeer->GetDisablePostProcessBlueprint(),
+                "secondary route pre-disabled AActor starts with post-process disabled");
+            Deadline->SetPropertyValue_InContainer(UI,0.0);
+            for(int I=0;I<60 && RoutePeer->GetDisablePostProcessBlueprint();++I){
+                W->RealTimeSeconds+=1.f/60.f;
+                Target->SetLastRenderTime(W->GetTimeSeconds());
+                RoutePeer->SetLastRenderTime(W->GetTimeSeconds());
+                TickPanel();
+                RoutePeer->TickAnimation(1.f/60.f,false);RoutePeer->RefreshBoneTransforms();
+            }
+            SP_REQUIRE(!RoutePeer->GetDisablePostProcessBlueprint() && RoutePeer->GetPostProcessInstance() &&
+                RoutePeer->GetPostProcessInstance()->GetClass()==SiblingHost &&
+                RoutePeer->VisibilityBasedAnimTickOption==EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones,
+                "secondary route null-PP AActor recovers post-process and tick option");
+            RoutePeer->UnregisterComponent();RouteOwner->Destroy();
+        }
         UE_LOG(LogTemp,Display,TEXT("SP_VERIFY ROUTES DONE"));
     }
     #include "CheckPalette.inl"

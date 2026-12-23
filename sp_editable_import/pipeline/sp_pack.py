@@ -50,7 +50,7 @@ def make_lod_fields(source,names,screens,matcount,cpu_access=None):
 def make_mesh(a,screens,physics,plan=None):
  old=decode(a,False);check(old['n']==1,'only one source LOD allowed');h,names,objs,e,bulk=getbody(a);h=list(h);check(len(objs)==1 and a[-4:]==bytes.fromhex('c1832a9e'),'bad object count')
  z,p=tags(e,names);new=[]
- if plan and plan.get('physics_chains'):
+ if plan and (plan.get('physics_chains') or (plan.get('native_bones') and plan.get('morph_bone_count'))):
   from physics_order import append_chains
   e=append_chains(e,p,names,plan,old['first'])
  render=render_profile(plan)

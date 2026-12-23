@@ -27,16 +27,34 @@ def default_python():
         if exe.is_file():return str(exe)
     return ''
 
+def _check_color_attributes(obj, expected):
+    layers=list(obj.data.color_attributes)
+    names=[a.name for a in layers]
+    if len(layers)==expected:
+        return
+    if expected==0:
+        raise ValueError(f"{obj.name} 含 {len(layers)} 层顶点色 {names}，当前模型要求不含顶点色（请删除多余层）")
+    if len(layers)>expected:
+        extra=[n for n in names if n!='COL0'] if 'COL0' in names else names[expected:]
+        if not extra:
+            extra=names[expected:]
+        hint='、'.join(extra)
+        raise ValueError(f"{obj.name} 含 {len(layers)} 层顶点色 {names}，当前模型要求保留 {expected} 层原始顶点色（请删除多余层，例如 {hint}）")
+    raise ValueError(f"{obj.name} 含 {len(layers)} 层顶点色 {names}，当前模型要求保留 {expected} 层原始顶点色（请补齐原始顶点色层）")
+
 def prepare(obj,mode):
     rig=check_armature(obj)
     meta=validate_source(obj);layout=meta['layout'];refs=profile(meta);mesh=obj.data
     from .physics import describe
+    from .morphs import collect_object_morph_specs
     extra,unused=describe(obj,meta)
+    morph_specs,morph_explicit=collect_object_morph_specs(obj)
     chains=extra.get('physics_chains',[])
     count=meta['bone_count']+sum(len(c['bones']) for c in chains)
-    require(not meta.get('morph_count'),meta['name']+' 含原生形态键，当前导出会丢失表情，请先将该网格移出本批次')
+    require(not meta.get('morph_count') or bool(morph_specs),meta['name']+' 含原生形态键，当前导出会丢失表情，请先在形态键面板配置动态形态或将该网格移出本批次')
     require(len(mesh.uv_layers)==meta['uv_count'] and meta['uv_count']>0,'UV 层数变化')
-    require(len(mesh.color_attributes)==meta['color_count']==1,'当前打包配置要求保留一层原始顶点色')
+    _check_color_attributes(obj,meta['color_count'])
+    require(meta['color_count']==1,f"{obj.name} 含 {len(mesh.color_attributes)} 层顶点色 {[a.name for a in mesh.color_attributes]}，当前打包配置要求保留 1 层原始顶点色")
     require(len(mesh.polygons)>0,'没有可导出的网格')
     for ob in [obj,rig]:
         require(all(abs(x-(i==j))<1e-5 for i,row in enumerate(ob.matrix_world) for j,x in enumerate(row)),'请先应用物体位置、旋转和缩放')
@@ -62,7 +80,7 @@ def prepare(obj,mode):
             n=len(c['spheres'])
             notices.append(f"简化碰撞 · {n} 个球 × {len(c['bones'])} 节 · {n*len(c['bones'])} 对")
     return dict(**layout,**refs,**extra,object=meta['name'],mesh_object=obj.name,source_sha256=meta['sha256'],bone_count=count,uv_count=meta['uv_count'],
-                weight_preview=weight_preview,notices=notices,
+                weight_preview=weight_preview,notices=notices,_morph_specs=morph_specs,_morph_explicit=sorted(morph_explicit),
                 sidecar_source=meta.get('source',''),sidecar_sha256=meta.get('sidecar_sha256',''),
                 slots=slots,original_slots=len(meta['slots']),native_slots=len(meta['slots']),controls=controls,panel_key=key,namespace=ns,textures=textures,skipped=skipped)
 
@@ -91,15 +109,29 @@ def _is_retarget(plan):
     return plan.get('variant',{}).get('mode')=='RETARGET'
 
 
+def _is_auto_morph(plan):
+    return plan.get('variant',{}).get('mode')=='AUTO' and bool(plan.get('morphs'))
+
+
+def _mirror_source_package(plan):
+    if _is_retarget(plan):
+        return plan.get('variant',{}).get('source_package','')
+    if _is_auto_morph(plan):
+        parent, sep, name = plan['package'].rpartition('/')
+        regular, count = re.subn(r'_State[0-9]+_', '_', name)
+        return parent + sep + regular if count == 1 else ''
+    return ''
+
+
 def _validate_control_groups(plans):
-    """Validate non-retarget control groups and verify RETARGET mirrors match their source."""
-    primary=[p for p in plans if not _is_retarget(p)]
+    """Validate non-retarget control groups and verify RETARGET/AUTO-morph mirrors match their source."""
+    primary=[p for p in plans if not _is_retarget(p) and not _is_auto_morph(p)]
     groups=job_control_groups(primary)
     by_pkg={p['package']:p for p in primary}
     for p in plans:
-        if not _is_retarget(p) or not p['controls']:
+        if (not _is_retarget(p) and not _is_auto_morph(p)) or (not p['controls'] and not p.get('morphs')):
             continue
-        src_pkg=p.get('variant',{}).get('source_package','')
+        src_pkg=_mirror_source_package(p)
         src=by_pkg.get(src_pkg)
         require(src is not None,'异骨架/同款变体找不到对应的主身体网格计划：'+p['package'])
         require(p['panel_key']==src['panel_key'],'变体面板键与主网格不一致 '+p['object'])
@@ -113,7 +145,7 @@ def _validate_control_groups(plans):
 
 def _build_order(p):
     # The owner must be cooked before any widget or host that depends on it.
-    return (_is_retarget(p), bool(re.search(r'_State[0-9]+_',p['object'])),
+    return (_is_retarget(p) or _is_auto_morph(p), bool(re.search(r'_State[0-9]+_',p['object'])),
             not is_body_plan(p), p['package'])
 
 
@@ -121,12 +153,19 @@ def share_panels(plans):
     """Pool only equivalent controls on compatible variants, without changing any Blender data."""
     groups={}
     for p in plans:
-        if not p['controls']:continue
+        if not p['controls'] and not p.get('morphs'):continue
         original=p['original_slots']
         layout=tuple((s['slot'] if i<original else '',s['material'],s.get('placeholder',False),
                       s.get('visibility_source_index')) for i,s in enumerate(p['slots']))
         keys=tuple(json.dumps({k:v for k,v in c.items() if k!='node'},sort_keys=True) for c in p['controls'])
-        signature=(re.sub(r'_State[0-9]+_', '_',p['package']),p['skeleton'],p['post'],p['bone_count'],len(p['screens']),original,layout,p['panel_key'],keys,json.dumps(p.get('physics_chains',[]),sort_keys=True))
+        morph_sig=tuple(
+            json.dumps({k:v for k,v in m.items() if k not in ('bones','bone_mode','max_error_mm','mean_error_mm')},sort_keys=True)
+            for m in p.get('morphs',())
+        )
+        # AUTO variants run snapshot_fbx independently and encode their own SP_MB_* bones,
+        # so they must compile their own ABP_CloakHost (reuse_host=False) while sharing WBP_Cloak.
+        own_host_key=p['package'] if _is_auto_morph(p) else ''
+        signature=(re.sub(r'_State[0-9]+_', '_',p['package']),p['skeleton'],p['post'],p['bone_count'],len(p['screens']),original,layout,p['panel_key'],keys,morph_sig,own_host_key,json.dumps(p.get('physics_chains',[]),sort_keys=True))
         groups.setdefault(signature,[]).append(p)
     if not groups:return
     # Stable order regardless of active object. Keep primary Hero families ahead of
@@ -148,9 +187,11 @@ def share_panels(plans):
             route_slots.append(spec)
         route=dict(peers=peers,namespace=first['namespace'],lods=len(first['screens']),
             original_slots=first['original_slots'],native_slots=first.get('native_slots',first['original_slots']),
-            slots=route_slots,controls=first['controls'])
-        if _is_retarget(first):
-            route['shared_controls_from']=first['variant']['source_package']
+            slots=route_slots,controls=first['controls'],morphs=first.get('morphs',[]))
+        if _is_retarget(first) or _is_auto_morph(first):
+            src_pkg=_mirror_source_package(first)
+            if src_pkg:
+                route['shared_controls_from']=src_pkg
         routes.append(route)
         for i,p in enumerate(group):
             p.update(peer_meshes=peers,namespace=first['namespace'],reuse_host=i>0)
@@ -163,7 +204,7 @@ def share_panels(plans):
         owner=min(families[0],key=_build_order)
         name=owner['namespace']
         for p in plans:
-            if p['controls']:
+            if p['controls'] or p.get('morphs'):
                 p.update(routes=routes,widget_namespace=name,reuse_widget=(p is not owner))
 
 def make_job(ctx):
@@ -174,6 +215,8 @@ def make_job(ctx):
         except ValueError as exc:raise ValueError(obj.name+' · '+str(exc)) from exc
     require(len({p['root'] for p in plans})==1,'一次只能导出同一个角色目录的网格')
     require(len({p['package'].casefold() for p in plans})==len(plans),'同一网格选中了多个分离件或副本，请先以原网格为活动对象 Ctrl+J 合并分离件，或取消选择重复副本')
+    from .morphs import compile_job_morphs
+    compile_job_morphs(plans,targets)
     if scene.sp_variants!='OFF':
         from .variant_retarget import parse_extra_variant_paths
         from .variants import expand_variants
@@ -197,7 +240,7 @@ def make_job(ctx):
     return configure_job(scene,plans,targets)
 
 def background_settings(scene, plans):
-    owners=[p for p in plans if p['controls']]
+    owners=[p for p in plans if p['controls'] or p.get('morphs')]
     if not scene.sp_panel_image or scene.sp_panel_opacity<=0 or not owners:
         return None
     path=Path(bpy.path.abspath(scene.sp_panel_image)).resolve()
@@ -254,7 +297,7 @@ def configure_job(scene,plans,targets,standalone=None):
         job['hair_mode']=mode
         # A body that owns the widget can discover hair for color changes.
         # Preserve the native Hair01 post-process and independent hair exports.
-        drivers=[x for x in plans if x.get('controls') and not x.get('reuse_widget')
+        drivers=[x for x in plans if (x.get('controls') or x.get('morphs')) and not x.get('reuse_widget')
                  and is_body_plan(x) and not _is_retarget(x)]
         if (mode=='SEPARATE' or plans[0]['character'].casefold()=='ashley') and len(drivers)==1:
             driver=drivers[0]
@@ -262,7 +305,7 @@ def configure_job(scene,plans,targets,standalone=None):
                 participants=[x for x in plans if x['package'] in route['peers']]
                 if not participants or not all(x.get('hair_profile') and not x.get('post')
                       and x.get('reuse_widget') and x.get('widget_namespace')==driver['namespace']
-                      and x.get('controls') and all(c.get('kind')=='texture' for c in x['controls'])
+                      and x.get('controls') and not x.get('morphs') and all(c.get('kind')=='texture' for c in x['controls'])
                       and not any(c['enabled'] for c in x.get('physics_chains',())) for x in participants):
                     continue
                 route['passive_palette']=True
@@ -271,7 +314,7 @@ def configure_job(scene,plans,targets,standalone=None):
                     x.setdefault('notices',[]).append('头发换色由身体面板控制，沿用原头发动画设置')
         if scene.sp_hair_package=='AUTO' and mode=='SEPARATE' and all(
                 not p.get('hair_profile') or
-                (not any(c['enabled'] for c in p.get('physics_chains',())) and
+                (not any(c['enabled'] for c in p.get('physics_chains',())) and not p.get('morphs') and
                  (not p['controls'] or p.get('passive_palette'))) for p in plans):
             job['auto_merge']=True
     if any(p.get('passive_palette') for p in plans):
@@ -369,10 +412,11 @@ class SPCheck(bpy.types.Operator):
                     ui.label(text=label,icon='PACKAGE')
                 if any(is_body_plan(p) for p in plans):
                     ui.label(text='构建时自动检查编队、角色展示和剧情，结果见兼容清单',icon='INFO')
-                unique=job_control_groups(plans)
+                unique=_validate_control_groups(plans)
                 for key,rows in unique.items():
                     if len(rows)>1:ui.label(text=f"{key} · 共用按钮「{rows[0]['label']}」· {len(rows)} 个实例 · {len(rows[0]['images'])} 档（含原图）",icon='LINKED')
-                if unique:ui.label(text=f'切换面板  {len(unique)} 个按钮  {(len(unique)+9)//10} 页',icon='WINDOW')
+                morph_total=sum(len(p.get('morphs',())) for p in plans if not p.get('reuse_host') and not _is_retarget(p) and not _is_auto_morph(p))
+                if unique or morph_total:ui.label(text=f'切换面板  {len(unique)} 个按钮  {(len(unique)+9)//10} 页'+(f'  ·  {morph_total} 个形态键' if morph_total else ''),icon='WINDOW')
                 for p in plans:
                     ui.label(text=p['object']+({'AUTO':'  ·  自动映射','SAME':'  ·  统一使用当前造型','RETARGET':'  ·  '+('跨目录同款' if p.get('variant',{}).get('kind')=='same_look' else '额外变体')}.get(p.get('variant',{}).get('mode'),'')),icon='MESH_DATA');ui.label(text=f"{len(p['slots'])} 槽  ·  {len(p['screens'])} 档  ·  {len({c['key'] for c in p['controls']})} 组切换")
                     for notice in p.get('notices',[]):ui.label(text=notice,icon='INFO')

@@ -16,12 +16,16 @@
 #include "Components/ButtonSlot.h"
 #include "Components/CanvasPanel.h"
 #include "Components/CanvasPanelSlot.h"
+#include "Components/CheckBox.h"
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
+#include "Components/ScrollBox.h"
 #include "Components/SizeBox.h"
+#include "Components/Slider.h"
 #include "Components/TextBlock.h"
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
+#include "Kismet/KismetMathLibrary.h"
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphSchema_K2.h"
@@ -249,15 +253,62 @@ void BuildWidgetTree(UWidgetTree& Tree)
             Slot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));Slot->SetPadding(FMargin(5,10,0,0));
         }
     }
+    UVerticalBox* MorphList=Layout;
+    if(Config.MorphControls.Num()>5){
+        auto* Limit=Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(),TEXT("SPShapeBounds"));
+        Limit->SetHeightOverride(Count>0?134.f:260.f);
+        Layout->AddChildToVerticalBox(Limit);
+        auto* Scroll=Tree.ConstructWidget<UScrollBox>(UScrollBox::StaticClass(),TEXT("SPShapeScroll"));
+        Limit->SetContent(Scroll);
+        MorphList=Tree.ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(),TEXT("SPShapeList"));
+        Scroll->AddChild(MorphList);
+    }
+    for(int32 I=0;I<Config.MorphControls.Num();++I){
+        const auto& M=Config.MorphControls[I];
+        auto* MorphRow=Tree.ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(),FName(*FString::Printf(TEXT("SPMorphRow_%d"),I)));
+        MorphList->AddChildToVerticalBox(MorphRow)->SetPadding(FMargin(0,7,0,0));
+        auto* Label=MakeText(Tree,M.LabelWidget,*M.Label,12.f,Ivory,Bold);Label->bIsVariable=true;
+        Label->SetTextOverflowPolicy(ETextOverflowPolicy::Ellipsis);
+        MorphRow->AddChildToHorizontalBox(Label)->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+        auto* Status=MakeText(Tree,M.Status,M.Mode==TEXT("FOLLOW")?TEXT("LINK"):TEXT("0"),10.f,Mint,Bold,45);Status->bIsVariable=true;
+        // A longer numeric label must not move the thumb underneath the pointer.
+        auto* StatusBox=Tree.ConstructWidget<USizeBox>(USizeBox::StaticClass(),FName(*FString::Printf(TEXT("SPMorphReadout_%d"),I)));
+        StatusBox->SetWidthOverride(42.f);
+        StatusBox->SetContent(Status);
+        MorphRow->AddChildToHorizontalBox(StatusBox)->SetPadding(FMargin(8,0,0,0));
+        if(M.Mode==TEXT("FOLLOW")){
+            continue;
+        }
+        auto* Slider=Tree.ConstructWidget<USlider>(USlider::StaticClass(),M.SliderWidget);
+        Slider->bIsVariable=true;Slider->SetMinValue(0.f);Slider->SetMaxValue(1.f);
+        Slider->SetStepSize(0.005f);Slider->SetValue(M.Mode==TEXT("ANIMATED")?FMath::Clamp((M.Speed-.1f)/1.9f,0.f,1.f):M.Default);
+        // The same capture path as the panel grip. The slider only paints the value.
+        Slider->SetVisibility(ESlateVisibility::HitTestInvisible);
+        Slider->SetIndentHandle(false);
+        auto* Track=MakeButton(Tree,M.Track(),FLinearColor::Transparent);
+        auto* TrackContent=CastChecked<UButtonSlot>(Track->SetContent(Slider));
+        TrackContent->SetHorizontalAlignment(HAlign_Fill);
+        TrackContent->SetVerticalAlignment(VAlign_Center);
+        TrackContent->SetPadding(FMargin(0.f,4.f));
+        MorphRow->AddChildToHorizontalBox(Track)->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+        if(M.Mode==TEXT("ANIMATED")){
+            auto* Play=Tree.ConstructWidget<UCheckBox>(UCheckBox::StaticClass(),M.PlayButton);
+            Play->bIsVariable=true;Play->SetIsChecked(M.Playing);
+            auto* PlayCaption=MakeText(Tree,FName(*FString::Printf(TEXT("SPMorphPlayLabel_%d"),I)),M.Playing?TEXT("PAUSE"):TEXT("PLAY"),10.f,Mint,Bold,45);
+            PlayCaption->bIsVariable=true;
+            Play->SetContent(PlayCaption);
+            MorphRow->AddChildToHorizontalBox(Play)->SetPadding(FMargin(8,0,0,0));
+        }
+    }
     auto* Stats=MakeText(Tree,TEXT("SPMetrics"),TEXT(""),11.f,Mint,Regular,45);
     Stats->bIsVariable=true;
     Layout->AddChildToVerticalBox(Stats)->SetPadding(FMargin(2,11,0,0));
-    const FString Footer=FString::Printf(TEXT("%02d   CONTROLS                                   %s    CLOSE"),Controls.Num(),*SPSettings().PanelKey);
+    const FString Footer=FString::Printf(TEXT("%02d   CONTROLS                                   %s    CLOSE"),Controls.Num()+Config.MorphControls.Num(),*SPSettings().PanelKey);
     Layout->AddChildToVerticalBox(MakeText(Tree,TEXT("PanelFooter"),*Footer,10.f,Muted,Regular,70))->SetPadding(FMargin(2,13,0,0));
 
 }
 
-bool AddClickRequest(UWidgetBlueprint& Blueprint, UEdGraph& Graph, FName ButtonName, FName RequestName, float Y, FName Signal=TEXT("OnClicked"), bool ValueOn=true)
+bool AddClickRequest(UWidgetBlueprint& Blueprint, UEdGraph& Graph, FName ButtonName, FName RequestName, float Y, FName Signal=TEXT("OnClicked"), bool ValueOn=true, FName Sample=NAME_None)
 {
     const FObjectProperty* Button = FindFProperty<FObjectProperty>(Blueprint.SkeletonGeneratedClass, ButtonName);
     const FMulticastDelegateProperty* Clicked = FindFProperty<FMulticastDelegateProperty>(
@@ -288,7 +339,36 @@ bool AddClickRequest(UWidgetBlueprint& Blueprint, UEdGraph& Graph, FName ButtonN
         return false;
     }
     Schema->TrySetDefaultValue(*Value, ValueOn?TEXT("true"):TEXT("false"));
+    if(!Sample.IsNone()){
+        // Sample on press too, so a click between two frames is not lost.
+        auto* Read=FEdGraphSchemaAction_K2NewNode::SpawnNode<UK2Node_CallFunction>(
+            &Graph,FVector2D(-80,Y),EK2NewNodeFlags::None,
+            [&](auto* N){N->FunctionReference.SetSelfMember(Sample);});
+        if(!Read || !Schema->TryCreateConnection(SetRequest->GetThenPin(),Read->FindPinChecked(UEdGraphSchema_K2::PN_Execute)))return false;
+    }
     return Value->DefaultValue == (ValueOn?TEXT("true"):TEXT("false"));
+}
+
+bool AddMorphPlayEvent(UWidgetBlueprint& Blueprint,UEdGraph& Graph,const FSPMorphControl& M,float Y){
+    const auto* Field=FindFProperty<FObjectProperty>(Blueprint.SkeletonGeneratedClass,M.PlayButton);
+    const auto* Signal=FindFProperty<FMulticastDelegateProperty>(UCheckBox::StaticClass(),TEXT("OnCheckStateChanged"));
+    if(!Field||!Signal)return false;
+    auto* Event=FEdGraphSchemaAction_K2NewNode::SpawnNode<UK2Node_ComponentBoundEvent>(&Graph,FVector2D(-760,Y),
+        EK2NewNodeFlags::None,[&](auto* N){N->InitializeComponentBoundEventParams(Field,Signal);});
+    if(!Event)return false;
+    const auto* Schema=CastChecked<UEdGraphSchema_K2>(Graph.GetSchema());
+    auto* SetValue=Schema->SpawnVariableSetNode(FVector2D(-450,Y),&Graph,M.PlayingState,nullptr);
+    auto* Dirty=Schema->SpawnVariableSetNode(FVector2D(-220,Y),&Graph,TEXT("SPRefresh"),nullptr);
+    auto* Changed=Schema->SpawnVariableSetNode(FVector2D(0,Y),&Graph,TEXT("bSPChanged"),nullptr);
+    auto* Value=Event->FindPin(TEXT("bIsChecked"),EGPD_Output);
+    if(!SetValue||!Dirty||!Changed||!Value)return false;
+    if(!Schema->TryCreateConnection(Value,SetValue->FindPin(M.PlayingState,EGPD_Input))||
+       !Schema->TryCreateConnection(Event->FindPinChecked(UEdGraphSchema_K2::PN_Then,EGPD_Output),SetValue->FindPinChecked(UEdGraphSchema_K2::PN_Execute))||
+       !Schema->TryCreateConnection(SetValue->GetThenPin(),Dirty->FindPinChecked(UEdGraphSchema_K2::PN_Execute))||
+       !Schema->TryCreateConnection(Dirty->GetThenPin(),Changed->FindPinChecked(UEdGraphSchema_K2::PN_Execute)))return false;
+    Schema->TrySetDefaultValue(*Dirty->FindPinChecked(TEXT("SPRefresh")),TEXT("true"));
+    Schema->TrySetDefaultValue(*Changed->FindPinChecked(TEXT("bSPChanged")),TEXT("true"));
+    return true;
 }
 
 bool AddPageChange(UWidgetBlueprint& BP,UEdGraph& Graph,FName Name,int32 Index,int32 Y)
@@ -318,7 +398,7 @@ bool CompilePanel(UWidgetBlueprint& Blueprint)
 
 UClass* SPBuildPanel()
 {
-    const bool Silent=SPSettings().Controls.IsEmpty();
+    const bool Silent=!SPSettings().HasPanel();
     const FName PanelAssetName(*FPackageName::GetShortName(SPSettings().Widget));
     const TCHAR* PanelPackagePath=*SPSettings().Widget;
     const FString Filename = FPackageName::LongPackageNameToFilename(PanelPackagePath, FPackageName::GetAssetPackageExtension());
@@ -364,9 +444,14 @@ UClass* SPBuildPanel()
         FEdGraphPinType BooleanType;
         BooleanType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
         FEdGraphPinType NumberType;NumberType.PinCategory=UEdGraphSchema_K2::PC_Int;
+        FEdGraphPinType FloatType;FloatType.PinCategory=UEdGraphSchema_K2::PC_Real;FloatType.PinSubCategory=UEdGraphSchema_K2::PC_Double;
         for(const auto& C:SPSettings().Controls)
             if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Request,BooleanType,TEXT("false"))||
                !FBlueprintEditorUtils::AddMemberVariable(Blueprint,C.Hidden,C.Indexed()?NumberType:BooleanType,C.Indexed()?TEXT("0"):TEXT("false")))return nullptr;
+        for(const auto& M:SPSettings().MorphControls)
+            if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,M.ValueState,FloatType,*FString::SanitizeFloat(M.Default))||
+               !FBlueprintEditorUtils::AddMemberVariable(Blueprint,M.SpeedState,FloatType,*FString::SanitizeFloat(M.Speed))||
+               !FBlueprintEditorUtils::AddMemberVariable(Blueprint,M.PlayingState,BooleanType,M.Playing?TEXT("true"):TEXT("false")))return nullptr;
         if(!FBlueprintEditorUtils::AddMemberVariable(Blueprint,TEXT("bIsMovingPanel"),BooleanType,TEXT("false")) ||
            !FBlueprintEditorUtils::AddMemberVariable(Blueprint,CloseRequestName,BooleanType,TEXT("false")) || !CompilePanel(*Blueprint))return nullptr;
         int32 RowY=0;
@@ -386,6 +471,13 @@ UClass* SPBuildPanel()
             }
         }
         SPAddPanelLogic(Blueprint);
+        for(int32 I=0;I<SPSettings().MorphControls.Num();++I){
+            const auto& M=SPSettings().MorphControls[I];
+            if(M.Mode!=TEXT("FOLLOW")&&
+                (!AddClickRequest(*Blueprint,*Graph,M.Track(),M.Holding(),1800.f+I*240.f,TEXT("OnPressed"),true,M.Sample()) ||
+                 !AddClickRequest(*Blueprint,*Graph,M.Track(),M.Holding(),1880.f+I*240.f,TEXT("OnReleased"),false)))return nullptr;
+            if(M.Mode==TEXT("ANIMATED")&&!AddMorphPlayEvent(*Blueprint,*Graph,M,1850.f+I*180.f))return nullptr;
+        }
     }
     if (!CompilePanel(*Blueprint) ||
         !Blueprint->GeneratedClass->IsFunctionImplementedInScript(GET_FUNCTION_NAME_CHECKED(UUserWidget, Tick)) ||

@@ -74,6 +74,11 @@ def changed_faces(obj,source,fi,vi):
     valid=(vi>=0)&(vi<len(orig.vertices));safe=np.where(valid,vi,0)
     co=data(mesh.vertices,'co',3,np.float32)
     moved=(~valid)|(np.max(np.abs(orig.vertices[safe]-co),axis=1)>1e-7)
+    # Islands with authored morphs must survive AUTO mapping even at value 0.
+    if mesh.shape_keys:
+        for key in mesh.shape_keys.key_blocks:
+            if key==mesh.shape_keys.reference_key:continue
+            moved |= np.max(np.abs(data(key.data,'co',3,np.float32)-co),axis=1)>1e-7
     repainted=np.zeros(len(mesh.vertices),dtype=bool)
     weights=[defaultdict(float) for _ in orig.vertices]
     for bi,j,w in orig.weights:
@@ -194,7 +199,24 @@ def assemble(obj,target,slots,keep,materials,transfers):
     new=bpy.data.meshes.new('SP_StateSnapshot');new.from_pydata(verts.tolist(),[],faces);new.update()
     require(not new.validate(verbose=False,clean_customdata=False),'合并后几何异常')
     names=[vg.name for vg in obj.vertex_groups]
+    shapes=[]
+    if old.shape_keys:
+        origin=data(old.shape_keys.reference_key.data,'co',3,np.float32)
+        for key in old.shape_keys.key_blocks:
+            if key==old.shape_keys.reference_key:continue
+            deltas=data(key.data,'co',3,np.float32)-origin
+            changed=np.flatnonzero(np.max(np.abs(deltas),axis=1)>1e-7)
+            require(np.isin(changed,vsrc).all(),'变体缺少形态顶点 '+key.name)
+            shapes.append((key.name,deltas[vsrc]))
     obj.data=new
+    if shapes:
+        obj.shape_key_add(name='Basis',from_mix=False)
+        for name,delta in shapes:
+            block=obj.shape_key_add(name=name,from_mix=False)
+            shaped=verts.astype(np.float32,copy=True)
+            shaped[len(vdst):]+=delta
+            block.data.foreach_set('co',shaped.ravel())
+            block.value=0.
     cv=lod.indices[native].ravel();new.polygons.foreach_set('use_smooth',np.r_[np.ones(len(native),bool),data(old.polygons,'use_smooth',1,bool)[edited]])
     for layer,uv in zip(old.uv_layers,lod.uvs):
         out=new.uv_layers.new(name=layer.name,do_init=False)
